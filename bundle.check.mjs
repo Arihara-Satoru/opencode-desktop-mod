@@ -403,29 +403,36 @@ if (asarIndex >= 0) {
     startupWindow.__oc_btw_slash("", { id: "startup-session" });
     assert.equal(toggles[0][0], "btw:main");
     if (main.includes('`sidebar.inbox.working.placement`')) {
-      assert.ok(patchedMain.includes("__ocDirectories.groups()"), "Group the native Inbox on the 2.4.2 contract");
+      assert.ok(patchedMain.includes("__ocDirectories.groups()"), "Group the native Inbox");
       assert.ok(patchedMain.includes("__ocDirectories.visible()"), "Keep shortcut order in sync with visible directory rows");
       assert.match(patchedMain, /open:target=>[\w$]+\.newDraft\(target\)/, "Use the native draft action for directory creation");
       assert.match(patchedMain, /label:\(\)=>[\w$]+\.t\(`command\.session\.new`\)/, "Resolve the localized label in the sidebar controller");
-      const headerMount = patchedMain.match(/([\w$]+)\(([\w$]+),__ocInboxDirectoryHeader\(([\w$]+)\(([\w$]+),\{get when\(\)\{return!([\w$]+)\.unlabeled\},get children\(\)\{return \3\(([\w$]+),\{[\s\S]{0,500}?\}\}\),\5,\1\),null\)/);
-      assert.ok(headerMount, "Mount the directory button without looking up translations in the row's DOM scope");
-      const [, insert, dom, component, show, section, heading] = headerMount;
+      const legacyMount = patchedMain.match(/([\w$]+)\(([\w$]+),__ocInboxDirectoryHeader\(([\w$]+)\(([\w$]+),\{get when\(\)\{return!([\w$]+)\.unlabeled\},get children\(\)\{return \3\(([\w$]+),\{[\s\S]{0,500}?\}\}\),\5,\1\),null\)/);
+      const directMount = patchedMain.match(/([\w$]+)\(([\w$]+),__ocInboxDirectoryHeader\(([\w$]+)\.unlabeled\?null:([\w$]+)\(([\w$]+),\{get id\(\)\{return`[^`]+`\},get label\(\)\{return \3\.label\}[\s\S]{0,220}?\}\),\3,\1\),null\)/);
+      assert.ok(legacyMount || directMount, "Mount the directory button without looking up translations in the row's DOM scope");
+      const [mount, insert, dom, component, show, section, heading] = legacyMount ??
+        [directMount[0], directMount[1], directMount[2], directMount[4], null, directMount[3], directMount[5]];
       const node = () => ({ children: [], append(...children) { this.children.push(...children); }, setAttribute(key, value) { this[key] = value; }, addEventListener(key, fn) { this[key] = fn; } });
       const host = node();
       let opened = 0;
       const headerHelper = patchedMain.match(/__ocInboxDirectoryHeader=(function inboxDirectoryHeader\([\s\S]+?\n\});/)?.[1];
       assert.ok(headerHelper);
-      vm.runInNewContext(`const __ocInboxDirectoryHeader=${headerHelper};${headerMount[0]}`, {
+      const props = { label: "repo", newSessionLabel: "新建会话", async newSession() { opened++; } };
+      const scope = {
         [insert]: (parent, child) => parent.append(child), [dom]: host,
-        [component]: (render, props) => render(props), [show]: props => props.when ? props.children : undefined,
+        [component]: (render, props) => render(props),
         [heading]: () => node(),
-        [section]: { label: "repo", newSessionLabel: "新建会话", async newSession() { opened++; } },
         document: { createElement: node },
-      });
+      };
+      if (show) scope[show] = props => props.when ? props.children : undefined;
+      const renderHeader = vm.runInNewContext(`const __ocInboxDirectoryHeader=${headerHelper};${section}=>{${mount}}`, scope);
+      renderHeader(props);
       const button = host.children[0].children[1];
       assert.equal(button["aria-label"], "新建会话 · repo");
       button.click();
       assert.equal(opened, 1);
+      renderHeader({ unlabeled: true });
+      assert.equal(host.children[1] ?? null, null, "Do not add a header to the pins or the show-more row");
       assert.ok(!patchedMain.includes('id:`drafts`,get label(){return'), "Remove the standalone Drafts section in the sidebar");
       const inboxModel = patchedMain.match(/([\w$]+)=([\w$]+)\(\(\)=>\{let [\w$]+=([\w$]+)\.entries\(\),[\w$]+=new Map\(([\w$]+)\(([\w$]+)\.state\)\.map\(\([\w$]+,[\w$]+\)=>\[([\w$]+)\([\w$]+\),[\w$]+\]\)\),[^;]+;return\{needs:[^;]+?\}\}\)(?=,__ocWorkingRefs)/);
       assert.ok(inboxModel, "Find the patched official Inbox model");
@@ -461,7 +468,38 @@ if (asarIndex >= 0) {
       assert.equal(keys(readModel().recent), "pin,newer,active,older", "A run beyond the recent limit remains visible above");
       assert.equal(readModel().more, false, "Do not offer more if every session is already displayed");
       assert.match(patchedMain, /return \[\.\.\.new Set\(\[.*?\.\.\.__ocDirectories\.visible\(\)/);
-      assert.equal([...patchedMain.matchAll(/rows:\(\)=>[\w$]+\(\(\)=>[\w$]+\(\)\.working,false,true\)/g)].length, 2);
+      assert.equal([...patchedMain.matchAll(/rows:\(\)=>[\w$]+\((?:\(\)=>[\w$]+\(\)\.working|[\w$]+),false,true\)/g)].length, 2);
+      if (main.includes(".setRemovedSessionSuccessor(")) {
+        const navigation = patchedMain.match(/([\w$]+)=(\(\)=>\{let ([\w$]+)=([\w$]+)\(\),([\w$]+)=([\w$]+)\(\);return \[\.\.\.new Set\(\[\.\.\.\3\.current,\.\.\.\3\.needs,\.\.\.__ocDirectories\.visible\(\),[\s\S]{0,300}?\.map\([\w$]+=>[\w$]+\.key\)\)\]\})/);
+        assert.ok(navigation, "Find 2.4.3's shared navigation and successor order");
+        const [, navigationKey, navigate, , modelRead, , workingRead] = navigation;
+        const callback = patchedMain.match(/\.setRemovedSessionSuccessor\((([\w$]+)=>\{let ([\w$]+)=[\w$]+=>[\s\S]{0,300}?if\(!([\w$]+)\|\|!\3\(\4\.entry\)\)return!1;let [\w$]+=new Set\(([\w$]+)\(\)\),[\w$]+=([\w$]+)\(\4\.keys,\4\.entry\.key,[\s\S]{0,300}?return!![\w$]+&&[\s\S]{0,150}?return [\w$]+\?\(([\w$]+)\.open\([\w$]+\),!0\):!1\})\)/);
+        assert.ok(callback && callback[5] === navigationKey, "The native successor reads the same patched navigation order");
+        const [, successorCallback, , , snapshot, , successorName, inboxApi] = callback;
+        const successorAt = patchedMain.indexOf(`function ${successorName}(`);
+        const successor = patchedMain.slice(successorAt).match(/^function [\w$]+\([^)]*\)\{[^{}]*\}/)?.[0];
+        assert.ok(successor);
+        const a = { key: "a", server: "local", session: { id: "a" } };
+        const hidden = { key: "hidden" };
+        const next = { key: "next" };
+        const otherRun = { key: "other-run" };
+        const byKey = new Map([a, hidden, next, otherRun].map(row => [row.key, row]));
+        let directories = [a, hidden, next];
+        let openedKey;
+        const side = navigate.match(/\.\.\.([\w$]+)\(\)\?\[\]:/)[1];
+        const expanded = navigate.match(/([\w$]+)\.archivedExpanded/)[1];
+        const runtime = vm.runInNewContext(`${successor};const ${navigationKey}=${navigate};({keys:${navigationKey},remove:${successorCallback}})`, {
+          [modelRead]: () => ({ current: [], needs: [], archived: [] }), [workingRead]: () => [next, otherRun],
+          [side]: () => true, [expanded]: { archivedExpanded: false },
+          __ocDirectories: { visible: () => directories },
+          [snapshot]: { entry: a, keys: ["a", "hidden", "next", "other-run"] },
+          [inboxApi]: { byKey: () => byKey, open: row => { openedKey = row.key; } },
+        });
+        assert.equal(runtime.keys().join(","), "a,hidden,next,other-run", "Prefer the upper row for a duplicated running session");
+        directories = [next];
+        assert.equal(runtime.remove({ server: "local", sessionIDs: ["a"] }), true);
+        assert.equal(openedKey, "next", "Archiving the current session skips rows in collapsed directory groups");
+      }
       for (const pattern of [/onArchive:\(\)=>void [\w$]+\.archive\([\w$]+\(\)\)/, /onUnarchive:\(\)=>void [\w$]+\.unarchive\([\w$]+\(\)\)/, /\.plural\(`sidebar\.inbox\.elapsed\.days`,Math\.floor/]) {
         const native = main.match(pattern)?.[0];
         assert.ok(native && patchedMain.includes(native), `Keep native Inbox behavior: ${pattern}`);

@@ -106,10 +106,10 @@ function inboxDirectoryHeader(header, section, insert) {
 }
 
 export function patchInboxSidebar(source, signal) {
-  // Match the 2.4.2 Inbox contract as a unit. If any link changes, leave the
+  // Match the 2.4.2/2.4.3 Inbox contract as a unit. If any link changes, leave the
   // entire native implementation intact instead of shipping a partial patch.
   const rows = /let ([\w$]+)=([\w$]+)=>[\w$]+\([\w$]+,\{get each\(\)\{return \2\(\)\.map\([\w$]+=>[\w$]+\.key\)\},children:[\s\S]{0,300}?=>[\w$]+\(([\w$]+),\{ref:/;
-  const recent = /\{id:`recent`,get label\(\)\{return [\w$]+\.t\(`sidebar\.inbox\.section\.recent`\)\},unlabeled:!0,get count\(\)\{return ([\w$]+)\(\)\.recent\.length\},rows:\(\)=>[\w$]+\(\(\)=>\1\(\)\.recent\),more:/;
+  const recent = /\{id:`recent`,get label\(\)\{return [\w$]+\.t\(`sidebar\.inbox\.section\.recent`\)\},(?:unlabeled:!0,)?get count\(\)\{return ([\w$]+)\(\)\.recent\.length\},rows:\(\)=>[\w$]+\(\(\)=>\1\(\)\.recent\),more:/;
   const sectionStart = /;return [\w$]+\([\w$]+,\{get loading\(\)\{return [\w$]+\.loading\(\)\},get announcement\(\)\{return [\w$]+\.text\},current:\{get count\(\)\{return [\w$]+\(\)\.current\.length\},rows:\(\)=>[\w$]+\(\(\)=>[\w$]+\(\)\.current\)\},sections:\[/;
   const navigation = /return\[\.\.\.([\w$]+)\.current,\.\.\.\1\.needs,\.\.\.\1\.recent,([^;]+?)\]\.map\(([\w$]+)=>\3\.key\)/;
   const recentMatch = source.match(recent);
@@ -139,17 +139,27 @@ export function patchInboxSidebar(source, signal) {
   const archived = [...inbox.matchAll(/([\w$]+)=[\w$]+\.filter\(([\w$]+)=>!([\w$]+)\(\2\)\),/g)]
     .find(match => match[1] === active)?.[3];
   const revealMatch = inbox.match(/([\w$]+)\.get\(([\w$]+)\)\?\.scrollIntoView\(/);
-  const workingRows = new RegExp(`rows:\\(\\)=>${row[1].replaceAll("$", "\\$")}\\(\\(\\)=>${model.replaceAll("$", "\\$")}\\(\\)\\.working\\)`, "g");
+  // 2.4.3 shares a row selector between both Working placements; it also
+  // supplies the active running row when the section is collapsed.
+  const workingSelector = inbox.match(/([\w$]+)=\(\)=>[\w$]+\.workingExpanded\?([\w$]+)\(\)\.working:\2\(\)\.working\.filter\(/);
+  if (workingSelector && workingSelector[2] !== model) return source;
+  const workingInput = workingSelector?.[1].replaceAll("$", "\\$") ?? `\\(\\)=>${model.replaceAll("$", "\\$")}\\(\\)\\.working`;
+  const workingRows = new RegExp(`rows:\\(\\)=>${row[1].replaceAll("$", "\\$")}\\(${workingInput}\\)`, "g");
   const cardStart = source.indexOf(`function ${row[3]}(`, end);
   if (active !== workingActive || shown[2] !== recentList || shown[3] !== workingList || !allEntries || !archived ||
     !revealMatch || revealMatch[1] !== rowRefs || !inbox.includes(`more:${candidates}.length>${limit}`) ||
     cardStart < 0 || [...source.slice(offset, cardStart).matchAll(workingRows)].length !== 2) return source;
 
   const draftsSection = inbox.match(/\{id:`drafts`,get label\(\)\{return ([\w$]+)\.t\(`sidebar\.inbox\.section\.drafts`\)\},get count\(\)\{return ([\w$]+)\(\)\.length\},rows:(\(\)=>[\w$]+\([\w$]+,\{get each\(\)\{return \2\(\)\},children:([\w$]+)=>[\w$]+\(([\w$]+),\{[\s\S]+?onOpen:\(\)=>([\w$]+)\.select\(\4\),onDiscard:\(\)=>[\w$]+\(\4\)\}\)\}\))\},(?=\{id:`needs`)/);
-  const draftsDecl = inbox.match(/;let ([\w$]+=[\w$]+=>[\w$]+\.state\([\w$]+,`prompt`,[\s\S]+?\.closeTab\([\w$]+\)\}),([\w$]+=([\w$]+)\(\(\)=>[\w$]+\(\)\.working\.find)/);
+  const draftsDecl = inbox.match(/;let ([\w$]+=[\w$]+=>[\w$]+\.state\([\w$]+,`prompt`,[\s\S]+?\.closeTab\([\w$]+\)\})(?:,([\w$]+=[\w$]+\(\(\)=>[\w$]+\(\)\.working\.find)|(?=;))/);
   const beforePins = inbox.match(/;let [\w$]+=[\w$]+=>\(\{server:[\w$]+\.server,sessionId:[\w$]+\.session\.id\}\),/);
-  const nativeHeader = source.slice(end, cardStart).match(/([\w$]+)\(([\w$]+),([\w$]+\([\w$]+,\{get when\(\)\{return!([\w$]+)\.unlabeled\},get children\(\)\{return [\w$]+\([\w$]+,\{get id\(\)\{return`[^`]+`\},get label\(\)\{return \4\.label\},get expanded\(\)\{return \4\.expanded\},get shimmer\(\)\{return \4\.shimmer\},get onToggle\(\)\{return \4\.onToggle\}\}\)\}\}\)),null\)/);
+  const listSource = source.slice(end, cardStart);
+  const legacyHeader = listSource.match(/([\w$]+)\(([\w$]+),([\w$]+\([\w$]+,\{get when\(\)\{return!([\w$]+)\.unlabeled\},get children\(\)\{return [\w$]+\([\w$]+,\{get id\(\)\{return`[^`]+`\},get label\(\)\{return \4\.label\},get expanded\(\)\{return \4\.expanded\},get shimmer\(\)\{return \4\.shimmer\},get onToggle\(\)\{return \4\.onToggle\}\}\)\}\}\)),null\)/);
+  const directHeader = listSource.match(/([\w$]+)\(([\w$]+),(([\w$]+)\(([\w$]+),\{get id\(\)\{return(`[^`]+`)\},get label\(\)\{return ([\w$]+)\.label\},get expanded\(\)\{return \7\.expanded\},get shimmer\(\)\{return \7\.shimmer\},get onToggle\(\)\{return \7\.onToggle\}\}\)),null\)/);
+  const directLabel = directHeader && listSource.match(/([\w$]+)\(\(\)=>([\w$]+)\(([\w$]+),`aria-labelledby`,(`[^`]+`)\)\)/);
+  const nativeHeader = legacyHeader ?? directHeader;
   if (!draftsSection || !draftsDecl || !beforePins || !nativeHeader) return source;
+  if (!legacyHeader && (!directLabel || directLabel[3] !== directHeader[2] || directLabel[4] !== directHeader[6])) return source;
   const [, language, draftList, renderDrafts, , draftCard, tabs] = draftsSection;
   const draftStart = source.lastIndexOf(`function ${draftCard}(`, cardStart);
   const nativeDraft = source.slice(draftStart, cardStart);
@@ -191,21 +201,32 @@ export function patchInboxSidebar(source, signal) {
   inbox = inbox.replace(nav[0], `return [...new Set([...${nav[1]}.current,...${nav[1]}.needs,...__ocDirectories.visible(),${nav[2]}].map(${nav[3]}=>${nav[3]}.key))]`);
   // Navigation registers immediately, so initialize the controller before it;
   // the rows callback is only invoked later by the native section renderer.
-  const modelEnd = inbox.match(/shown:[\w$]+\}\}\),[\w$]+=new Map;/);
+  const modelEnd = inbox.match(/shown:[\w$]+\}\}\),/);
   if (!modelEnd) return source;
   inbox = inbox.replace(modelEnd[0], modelEnd[0].replace("),", `),__ocWorkingRefs=new Map,__ocDirectories=__ocCreateInboxDirectories(()=>${model}().recent,${modelMatch[1]},(...args)=>${renderRows}(...args),${modelMatch[3]},${signal},{list:${draftList},rows:${draftRows},open:target=>${tabs}.newDraft(target),label:()=>${language}.t(\`command.session.new\`)}),`));
-  inbox = inbox.replace(draftsDecl[0], () => `;let ${draftsDecl[2]}`)
+  inbox = inbox.replace(draftsDecl[0], () => draftsDecl[2] ? `;let ${draftsDecl[2]}` : "")
     .replace(beforePins[0], () => `;let ${draftsDecl[1]}${beforePins[0]}`);
   // Keep native section object identities stable when directory membership changes.
   const sectionsAt = inbox.indexOf(section[0]) + section[0].length;
   const nativeSections = inbox.slice(sectionsAt, -1).replace(draftsSection[0], "").replace(recentMatch[0],
-    recentMatch[0].replace(`${model}().recent.length`, `Number(${model}().more)`)
+    recentMatch[0].replace(/,(?:unlabeled:!0,)?get count/, ",unlabeled:!0,get count")
+      .replace(`${model}().recent.length`, `Number(${model}().more)`)
       .replace(/rows:\(\)=>[\w$]+\(\(\)=>[\w$]+\(\)\.recent\)/, "rows:()=>null"));
   const beforeReturn = sectionsAt - section[0].length;
   inbox = inbox.slice(0, beforeReturn) + `;const __ocNativeSections=[${nativeSections}];` +
     section[0].slice(1).replace("sections:[", "get sections(){return[__ocNativeSections[0],...__ocDirectories.groups(),...__ocNativeSections.slice(1)]}");
-  const renderedInbox = (inbox + source.slice(end, draftStart))
+  let renderedInbox = (inbox + source.slice(end, draftStart))
     .replace(workingRows, match => `${match.slice(0, -1)},false,true)`)
-    .replace(nativeHeader[0], () => `${nativeHeader[1]}(${nativeHeader[2]},__ocInboxDirectoryHeader(${nativeHeader[3]},${nativeHeader[4]},${nativeHeader[1]}),null)`);
+    .replace(nativeHeader[0], () => {
+      const [, insert, host, header] = nativeHeader;
+      const section = legacyHeader ? legacyHeader[4] : directHeader[7];
+      const body = legacyHeader ? header : `${section}.unlabeled?null:${header}`;
+      return `${insert}(${host},__ocInboxDirectoryHeader(${body},${section},${insert}),null)`;
+    });
+  if (!legacyHeader) {
+    const [, effect, attr, host, id] = directLabel;
+    const section = directHeader[7];
+    renderedInbox = renderedInbox.replace(directLabel[0], () => `${effect}(()=>{${attr}(${host},\`aria-label\`,${section}.unlabeled?${section}.label:void 0);${attr}(${host},\`aria-labelledby\`,${section}.unlabeled?void 0:${id})})`);
+  }
   return `const __ocCreateInboxDirectories=${createInboxDirectories},__ocInboxDirectoryHeader=${inboxDirectoryHeader};\n` + source.slice(0, offset) + renderedInbox + styledDraft + styledCard + source.slice(cardStart + card.length);
 }
