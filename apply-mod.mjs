@@ -49,6 +49,7 @@ import { hasNativeGoals, prepareGoals, supportsGoals } from "./goal-plugin/deplo
 import { patchGoalComposer } from "./goal-composer-patch.mjs";
 import { patchContextDashboard } from "./context-dashboard-patch.mjs";
 import { patchBrowserLinkMenu } from "./browser-link-menu-patch.mjs";
+import { patchUserMessageTime } from "./user-message-time-patch.mjs";
 import { writeDesktopPatch } from "./desktop-install.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -698,6 +699,12 @@ ${symbols.TextShimmer ? `  ${symbols.TextShimmer} as TextShimmer,` : ""}
     console.warn(`[patch] 文件快捷操作未启用：${error.message} 保留原生文件行为及其他增强。`);
   }
   let routeSource = patchSessionRouteBundle(origRouteSrc);
+  try {
+    routeSource = patchUserMessageTime(routeSource);
+    console.log("[patch] 用户消息：显示发送日期和时间（精确到秒）。");
+  } catch (error) {
+    console.warn(`[patch] 消息发送时间未启用：${error.message} 保留原生消息信息栏。`);
+  }
   const patchedPanelBuf = Buffer.from(customPanelSrc, "utf8");
 
   const customSidebarSrc = fs.readFileSync(customSidebarPath, "utf8");

@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  release:
+    if: ${{ !github.event.deleted }}
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Run tests
+        run: |
+          New-Item -ItemType Directory -Force "$HOME/AppData/Local/Temp/opencode" | Out-Null
+          npm test
+
+      - name: Package tagged files
+        run: |
+          $name = "opencode-desktop-mod-$env:GITHUB_REF_NAME"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          # Include the checked-in offline plugin and launchers but not source-only tests or local files.
+          git archive --format=zip --prefix="$name/" --output="$zip" HEAD -- `
+            ':(top,glob)*.mjs' ':(top,exclude,glob)*.check.mjs' `
+            ':(top,glob)*.js' ':(top,glob)*.cjs' ':(top,glob)*.sh' ':(top,glob)*.cmd' `
+            LICENSE README.md package.json docs `
+            goal-plugin/deploy.mjs goal-plugin/install.mjs goal-plugin/dist `
+            goal-plugin/LICENSE goal-plugin/LICENSES goal-plugin/NOTICE goal-plugin/README.md
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create release ZIP.' }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content -Encoding utf8NoBOM "$zip.sha256"
+
+      - name: Smoke-test extracted ZIP
+        run: |
+          $name = "opencode-desktop-mod-$env:GITHUB_REF_NAME"
+          $fixture = Join-Path $env:RUNNER_TEMP 'release-smoke'
+          Expand-Archive -LiteralPath "$env:RUNNER_TEMP/$name.zip" -DestinationPath $fixture
+          $package = Join-Path $fixture $name
+          foreach ($launcher in '应用桌面端补丁.cmd', '还原官方原版.cmd', 'apply-mod.sh', 'restore.sh') {
+            if (!(Test-Path -LiteralPath "$package/$launcher" -PathType Leaf)) { throw "Missing launcher: $launcher" }
+          }
+
+          $config = Join-Path $fixture 'opencode.jsonc'
+          $env:OPENCODE_ASAR_PATH = Join-Path $fixture 'app.asar'
+          $backup = "$env:OPENCODE_ASAR_PATH.bak"
+          Set-Content -LiteralPath $backup -Value 'release smoke test backup'
+          node "$package/apply-mod.mjs" --restore --force --goals-config "$config"
+          if ($LASTEXITCODE -ne 0) { throw 'Restore failed from extracted ZIP.' }
+          if ((Get-FileHash -LiteralPath $env:OPENCODE_ASAR_PATH).Hash -ne (Get-FileHash -LiteralPath $backup).Hash) {
+            throw 'Restored file differs from the backup.'
+          }
+          node "$package/goal-plugin/install.mjs" --config "$config"
+          if ($LASTEXITCODE -ne 0) { throw 'Offline goal plugin deployment failed from extracted ZIP.' }
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $name = "opencode-desktop-mod-$tag"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          @"
+          ## 下载与安装
+
+          从 **Assets** 下载 **$name.zip** 并完整解压。需要 OpenCode Desktop 与 Node.js 18+，无需运行 npm install。
+
+          1. 完全退出 OpenCode Desktop。
+          2. 在解压目录双击「应用桌面端补丁.cmd」（Windows），或运行 ``node apply-mod.mjs``（所有平台）。
+          3. 安装后重新打开 OpenCode Desktop。
+
+          还原命令：``node apply-mod.mjs --restore``。校验文件：``$name.zip.sha256``。
+          兼容性与详细用法见 [README]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$tag/README.md)。
+
+          ## 此版本变更
+
+          "@ | Set-Content -LiteralPath $notes -Encoding utf8NoBOM
+          gh release create "$tag" "$zip" "$zip.sha256" --verify-tag `
+            --title "OpenCode Desktop Mod $tag" --notes-file "$notes" --notes-from-tag

@@ -10,9 +10,35 @@ import { resolvePanelSymbols, resolveTooltipSymbol, resolvePanelChunkImport } fr
 import { hasNativeGoals, supportsGoals } from "./goal-plugin/deploy.mjs";
 import { createInboxDirectories } from "./inbox-sidebar-patch.mjs";
 import { browserLinkItems, patchBrowserLinkMenu } from "./browser-link-menu-patch.mjs";
+import { __ocMountUserMessageTime, patchUserMessageTime } from "./user-message-time-patch.mjs";
 
 const cwd = path.dirname(fileURLToPath(import.meta.url));
 const patcher = fs.readFileSync(path.join(cwd, "apply-mod.mjs"), "utf8");
+{
+  const footer = { style: { removeProperty(name) { delete this[name]; } } };
+  const time = { dataset: {}, style: {}, removeAttribute(name) { if (name === "datetime") delete this.dateTime; } };
+  const model = { textContent: "Build · Model" };
+  const children = [model];
+  const meta = { ownerDocument: { createElement: tag => { assert.equal(tag, "time"); return time; } },
+    prepend: node => children.unshift(node) };
+  let created = new Date(2026, 0, 2, 3, 4, 5).getTime();
+  let update;
+  __ocMountUserMessageTime(footer, meta, () => created, effect => { update = effect; effect(); });
+  assert.deepEqual(children, [time, model], "Place send time before the native metadata");
+  assert.equal(time.textContent, "2026-01-02 03:04:05");
+  assert.equal(time.dateTime, new Date(created).toISOString());
+  assert.equal(footer.style.opacity, "1", "Make send time visible without hover");
+  created += 1000;
+  update();
+  assert.equal(time.textContent, "2026-01-02 03:04:06", "A reused message row must refresh the timestamp");
+  for (created of [undefined, NaN, 1e20]) {
+    update();
+    assert.equal(time.hidden, true);
+    assert.equal(time.dateTime, undefined);
+    assert.equal(footer.style.opacity, undefined);
+  }
+  assert.throws(() => patchUserMessageTime("export {}"), /无法唯一定位/);
+}
 {
   const opened = [], errors = [];
   const shell = { openExternal: async url => { opened.push(url); } };
@@ -660,7 +686,11 @@ if (asarIndex >= 0) {
     }
     const result = patched.read(assetsPath + routeName);
     const withoutUsage = result.replace(/ocUsageSession:\(\)=>([\w$]+)\.session\.data\.isChild\(\)\?void 0:\1\.view\(\),/, "");
-    assert.ok(withoutUsage === patchRoute(route), "The usage bridge must be the only change on top of the existing route patch");
+    const timelineRoute = patchRoute(route);
+    const hasUserTime = result.includes("__ocMountUserMessageTime(");
+    if (version === "2.4.3") assert.ok(hasUserTime, "Render send times in the native user footer");
+    assert.equal(withoutUsage, hasUserTime ? patchUserMessageTime(timelineRoute) : timelineRoute,
+      "The usage bridge and user timestamp must be the only changes on top of the existing route patch");
     checkTimelineBridge(result);
     assert.ok(result.includes("ui.message.forkMessage"), "Keep official fork action");
     const copyFooter = route.match(/function [\w$]+\(e\)\{(?:(?!function [\w$]+\(e\)\{)[\s\S])*?ui\.message\.copyResponse[\s\S]*?\}\}/)?.[0];

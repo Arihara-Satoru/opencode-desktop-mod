@@ -164,6 +164,7 @@
 | 操作 | 与 Mod 的关系 |
 | --- | --- |
 | 从此消息创建新会话 | OpenCode 2.2.0 起由原生消息菜单提供；Mod 不重复注入按钮或接管命名。 |
+| 查看消息发送时间 | 用户消息下方的模型信息旁按本机时区显示 `YYYY-MM-DD HH:mm:ss`。 |
 | 划词引用到主对话 | 保留原生工具条；Mod 的「引用到 /btw／解释」附在旁边，无原生工具条的旧版使用独立浮层。 |
 | 最近使用 / 收藏模型 | 顶部是快捷入口，模型仍保留在原提供商分组；独立的行标识保留各入口的键盘定位。 |
 | 在默认浏览器中打开 | 右键点击网页链接（HTTP / HTTPS），选择「在默认浏览器中打开」。普通点击仍使用 OpenCode 的浏览器设置。 |
@@ -267,6 +268,18 @@ node bundle.check.mjs --asar "官方 app.asar 副本路径"
 ```
 
 以上命令在源码仓库内执行。ASAR 集成检查在临时副本上运行。报告安装问题时，可附上 OpenCode 版本、系统、安装日志和复现步骤。
+
+### 发布新版本
+
+平时推送 `main` 只更新代码。准备发布时，更新 `package.json` 的版本号并提交，在该提交上创建并推送 `v主版本.次版本.修订号` 标签（例如 `v1.0.2`）：
+
+```sh
+git push origin main
+git tag -a v1.0.2 -m "填写本版更新说明"
+git push origin v1.0.2
+```
+
+[GitHub Actions](https://github.com/Arihara-Satoru/opencode-desktop-mod/actions/workflows/release.yml) 会运行测试、检查解压后的安装包，然后发布带 ZIP 和 SHA-256 校验文件的 Release。标签说明会附在发布说明中。
 
 ## 开源许可
 
