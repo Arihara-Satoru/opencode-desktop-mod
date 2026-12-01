@@ -1,6 +1,6 @@
 {
   "name": "opencode-desktop-mod",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Timeline scrubber, upgraded /btw companion, Codex sidebar, voice input and chat layout mod for OpenCode Desktop",
   "type": "module",
   "main": "apply-mod.mjs",

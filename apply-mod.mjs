@@ -786,7 +786,7 @@ ${symbols.TextShimmer ? `  ${symbols.TextShimmer} as TextShimmer,` : ""}
     ...["file-actions-main.mjs", "file-actions-core.mjs"].map(name => [desktopFiles, name, fs.readFileSync(path.join(__dirname, name))]),
     [assetsMap, "file-actions.mjs", fs.readFileSync(path.join(__dirname, "file-actions.mjs"))],
   ];
-  if (fileActionsEnabled) console.log("[patch] 文件快捷操作：点击打开、右键定位/复制路径，Windows 脚本运行与目录终端。");
+  if (fileActionsEnabled) console.log("[patch] 文件快捷操作：单击在侧边栏打开，右键可用系统应用打开、定位或复制路径。");
 
   // Append patched files to the end of payload so all existing offsets remain untouched
   const patchedFiles = [

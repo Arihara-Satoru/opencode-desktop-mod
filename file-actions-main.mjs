@@ -113,7 +113,7 @@ export async function showFileMenu(file, owner, sender) {
 const pending = new Set();
 ipcMain.handle("oc-mod:files", async (event, action, data) => {
   if (!trusted(event)) throw new Error("文件操作仅供桌面主窗口使用。");
-  if (action !== "open" && action !== "menu") throw new Error("不支持的文件操作。");
+  if (action !== "menu") throw new Error("不支持的文件操作。");
   const file = resolveFileTarget(data, process.platform, os.homedir());
   const sender = event.sender;
   if (pending.has(sender.id)) return;
@@ -121,7 +121,6 @@ ipcMain.handle("oc-mod:files", async (event, action, data) => {
   try {
     const owner = BrowserWindow.fromWebContents(sender);
     if (!owner) throw new Error("找不到文件操作所属窗口。");
-    if (action === "open") await openFile(file, owner);
-    else await showFileMenu(file, owner, sender);
+    await showFileMenu(file, owner, sender);
   } finally { pending.delete(sender.id); }
 });

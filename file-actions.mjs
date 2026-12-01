@@ -17,41 +17,22 @@ export function fileSessionContext(session) {
 }
 
 export function bindFileRoot(root, session, bridge, report) {
-  const target = event => {
-    const file = fileLinkTarget(event.target, root);
-    const context = file && fileSessionContext(session());
-    return context && { ...context, path: file.path };
-  };
-  const invoke = (action, data) => Promise.resolve().then(() => bridge[action](data)).catch(report);
-  const click = event => {
-    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
-    const data = target(event);
-    if (!data) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    void invoke("open", data);
-  };
+  // Native Markdown handles clicks and Enter, including sidebar file previews.
   const menu = event => {
     if (event.defaultPrevented) return;
-    const data = target(event);
-    if (!data) return;
+    const file = fileLinkTarget(event.target, root);
+    const context = file && fileSessionContext(session());
+    if (!context) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    void invoke("menu", data);
+    void Promise.resolve().then(() => bridge.menu({ ...context, path: file.path })).catch(report);
   };
   const key = event => {
-    if (event.defaultPrevented || event.repeat) return;
-    if (event.key === "ContextMenu" || event.key === "F10" && event.shiftKey) return menu(event);
-    if (event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) click({
-      target: event.target, button: 0,
-      preventDefault: () => event.preventDefault(), stopImmediatePropagation: () => event.stopImmediatePropagation(),
-    });
+    if (!event.repeat && (event.key === "ContextMenu" || event.key === "F10" && event.shiftKey)) menu(event);
   };
-  root.addEventListener("click", click, true);
   root.addEventListener("contextmenu", menu, true);
   root.addEventListener("keydown", key, true);
   return () => {
-    root.removeEventListener("click", click, true);
     root.removeEventListener("contextmenu", menu, true);
     root.removeEventListener("keydown", key, true);
   };

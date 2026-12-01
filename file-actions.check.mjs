@@ -44,30 +44,44 @@ assert.deepEqual(fileSessionContext(session), base);
 assert.equal(fileSessionContext({ ...session, server: { local: false, url: "http://localhost:1" } }), undefined);
 assert.equal(fileSessionContext({ ...session, location: { workspaceID: "remote" } }), undefined);
 
-// Real delegated renderer listeners, including nested link labels and keyboard.
+// The Mod handles only the menu; the native Markdown handler owns activation.
 const listeners = new Map(), calls = [];
+const code = {
+  tagName: "CODE", textContent: "  src/a.ts#L12  ",
+  closest: selector => selector === '[data-component="markdown"]' ? root : null,
+};
 const root = {
-  contains: el => el === link,
+  contains: el => el === link || el === code,
   addEventListener: (type, fn, capture) => { assert.equal(capture, true); listeners.set(type, fn); },
   removeEventListener: type => listeners.delete(type),
 };
 const link = { tagName: "A", dataset: { localLink: "报告.pdf" }, closest: () => root };
-const label = { closest: () => link };
-const nestedCode = { closest: selector => selector === 'a[data-local-link]' ? link : { tagName: "CODE" } };
-assert.equal(fileLinkTarget(nestedCode, root).path, "报告.pdf", "An inline code label must use its containing link's target");
+const label = { closest: selector => selector === 'a[data-local-link]' ? link : null };
+const inlineCode = { closest: selector => selector === ':not(pre) > code[data-inline-code-kind="path"]' ? code : null };
+assert.equal(fileLinkTarget(label, root).path, "报告.pdf", "A nested label must use its containing link's target");
 let current = session;
-const stop = bindFileRoot(root, () => current, { open: data => calls.push(["open", data]), menu: data => calls.push(["menu", data]) }, error => { throw error; });
-const event = extra => ({ target: label, button: 0, preventDefault() { this.prevented = true; }, stopImmediatePropagation() { this.stopped = true; }, ...extra });
-let e = event(); listeners.get("click")(e); await Promise.resolve(); await Promise.resolve();
-assert.equal(calls[0][0], "open"); assert.ok(e.prevented && e.stopped);
-e = event(); listeners.get("contextmenu")(e); await Promise.resolve(); await Promise.resolve(); assert.equal(calls[1][0], "menu");
-listeners.get("keydown")(event({ key: "Enter" })); await Promise.resolve(); await Promise.resolve(); assert.equal(calls.length, 3);
-listeners.get("keydown")(event({ key: "F10", shiftKey: true })); await Promise.resolve(); await Promise.resolve(); assert.equal(calls[3][0], "menu");
-for (const extra of [{ ctrlKey: true }, { metaKey: true }, { defaultPrevented: true }, { button: 1 }]) {
-  e = event(extra); listeners.get("click")(e); assert.ok(!e.prevented);
+const stop = bindFileRoot(root, () => current, { menu: data => calls.push(data) }, error => { throw error; });
+const event = extra => ({ target: label, preventDefault() { this.prevented = true; }, stopImmediatePropagation() { this.stopped = true; }, ...extra });
+assert.ok(!listeners.has("click"), "Let OpenCode open both Markdown links and inline file paths on click");
+let e = event({ key: "Enter" }); listeners.get("keydown")(e);
+assert.ok(!e.prevented && !e.stopped, "Let native keyboard activation open the file in OpenCode");
+await Promise.resolve(); assert.equal(calls.length, 0);
+
+for (const [type, extra, file] of [
+  ["contextmenu", {}, "报告.pdf"],
+  ["contextmenu", { target: inlineCode }, "src/a.ts#L12"],
+  ["keydown", { key: "F10", shiftKey: true }, "报告.pdf"],
+]) {
+  e = event(extra); listeners.get(type)(e);
+  assert.ok(e.prevented && e.stopped);
+  await Promise.resolve();
+  assert.deepEqual(calls.at(-1), { ...base, path: file });
 }
-current = { ...session, server: { local: false } }; e = event(); listeners.get("click")(e); assert.ok(!e.prevented);
-assert.equal(calls.length, 4);
+for (const extra of [{ defaultPrevented: true }, { target: { closest: () => null } }]) {
+  e = event(extra); listeners.get("contextmenu")(e); assert.ok(!e.prevented);
+}
+current = { ...session, server: { local: false } }; e = event(); listeners.get("contextmenu")(e); assert.ok(!e.prevented);
+await Promise.resolve(); assert.equal(calls.length, 3);
 stop(); assert.equal(listeners.size, 0);
 
 // Run the actual main-process implementation with isolated host APIs. No real
@@ -100,9 +114,11 @@ const evt = { sender, senderFrame: frame };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const menu = async file => { await handler(evt, "menu", { ...base, path: file }); return items; };
 const select = async label => { const item = items.find(item => item.label === label); assert.ok(item, label); item.click(); await tick(); };
-await handler(evt, "open", { ...base, path: "报告.pdf" }); assert.equal(opens.at(-1), resolve("报告.pdf"));
-await handler(evt, "open", { ...base, path: "部署.PS1" }); assert.match(launches.at(-1).exe, /System32\\notepad.exe$/); assert.equal(launches.at(-1).options.shell, false);
-await menu("部署.ps1"); assert.ok(items.some(item => item.label === "使用 PowerShell 运行…"));
+await assert.rejects(handler(evt, "open", { ...base, path: "报告.pdf" }), /不支持的文件操作/);
+await menu("报告.pdf"); assert.equal(opens.length, 0, "Opening the menu must not launch the associated app");
+await select("打开文件"); assert.deepEqual(opens, [resolve("报告.pdf")]);
+await menu("部署.PS1"); assert.ok(items.some(item => item.label === "使用 PowerShell 运行…"));
+await select("使用文本编辑器打开"); assert.match(launches.at(-1).exe, /System32\\notepad.exe$/); assert.equal(launches.at(-1).options.shell, false);
 let before = launches.length; await select("使用 PowerShell 运行…"); assert.equal(launches.length, before, "Cancel never launches");
 confirmation = 1; await select("使用 PowerShell 运行…"); assert.equal(launches.length, before + 1); assert.match(launches.at(-1).exe, /PowerShell\\7\\pwsh.exe$/);
 assert.match(dialogs.at(-1).detail, /工作目录/); assert.ok(launches.at(-1).args.includes("-NoExit"));
@@ -118,19 +134,18 @@ await select("复制完整路径"); assert.equal(copied.length, 1);
 directory = true; await menu("folder"); assert.ok(items.some(item => item.label === "在此处打开终端")); assert.ok(!items.some(item => item.label?.includes("运行…"))); directory = false;
 missing = true; await menu("missing.pdf"); assert.equal(items.find(item => item.label === "打开文件").enabled, false); await select("复制完整路径"); assert.equal(copied.at(-1), resolve("missing.pdf")); missing = false;
 realOverride = "\\\\server\\share\\a.ps1"; await menu("link.ps1"); assert.equal(items.find(item => item.label === "使用 PowerShell 运行…"), undefined); realOverride = undefined;
-confirmation = 0; before = opens.length; await handler(evt, "open", { ...base, path: "a.exe" }); assert.equal(opens.length, before);
-for (const bad of [{ ...evt, senderFrame: { url: frame.url } }, { sender: { ...sender, mainFrame: { url: "https://evil.example" } }, senderFrame: { url: "https://evil.example" } }]) await assert.rejects(handler(bad, "open", { ...base, path: "a.pdf" }));
+confirmation = 0; before = opens.length; await menu("a.exe"); await select("打开文件"); assert.equal(opens.length, before);
+for (const bad of [{ ...evt, senderFrame: { url: frame.url } }, { sender: { ...sender, mainFrame: { url: "https://evil.example" } }, senderFrame: { url: "https://evil.example" } }]) await assert.rejects(handler(bad, "menu", { ...base, path: "a.pdf" }));
 await assert.rejects(handler(evt, "run", { ...base, path: "a.ps1" }));
-await assert.rejects(handler(evt, "open", { ...base, local: false, path: "a.pdf" }));
-openError = "no application"; await assert.rejects(handler(evt, "open", { ...base, path: "a.pdf" }), /无法打开文件/); openError = "";
+await assert.rejects(handler(evt, "menu", { ...base, local: false, path: "a.pdf" }));
+openError = "no application"; await menu("a.pdf"); await select("打开文件"); assert.match(dialogs.at(-1).message, /无法打开文件/); openError = "";
 
 const exposed = {};
 vm.runInNewContext(fs.readFileSync(new URL("./file-actions-preload.cjs", import.meta.url), "utf8"), {
   require: name => { assert.equal(name, "electron"); return { contextBridge: { exposeInMainWorld: (name, value) => { exposed[name] = value; } }, ipcRenderer: { invoke: (...args) => args } }; },
 });
-assert.deepEqual(Object.keys(exposed.__ocFiles).sort(), ["menu", "open"]);
-assert.equal(exposed.__ocFiles.open(base)[0], "oc-mod:files");
-assert.equal(exposed.__ocFiles.menu(base)[1], "menu");
+assert.deepEqual(Object.keys(exposed.__ocFiles), ["menu"]);
+assert.deepEqual(exposed.__ocFiles.menu(base), ["oc-mod:files", "menu", base]);
 
 if (process.platform === "win32") {
   const temp = fs.mkdtempSync(path.join(os.homedir(), "AppData/Local/Temp/opencode/file-actions-"));
