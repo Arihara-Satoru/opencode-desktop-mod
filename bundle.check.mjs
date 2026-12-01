@@ -294,9 +294,38 @@ if (asarIndex >= 0) {
     apply();
     assert.deepEqual(fs.readFileSync(target), first);
     const patched = archive(first);
-    console.log(execFileSync(process.execPath, ["--experimental-vm-modules", "module-link.check.mjs", target,
-      panelName, mainName, routeName, "sidebar-codex.js", "chat-width.js", "voice-input.mjs", "long-text.mjs"], { cwd, encoding: "utf8" }));
     const patchedMain = patched.read(assetsPath + mainName);
+    const dashboardRoots = [];
+    assert.ok(!patchedMain.includes("__ocUsagePill("), "Never restore the old above-composer pill");
+    if (patchedMain.includes("__ocBindUsage(")) {
+      const tabs = Object.keys(assets).filter(name => /^tab-.*\.js$/.test(name) &&
+        patched.read(assetsPath + name).includes("__ocUsageDashboard("));
+      assert.equal(tabs.length, 1, "Enhance only the registered native Context tab");
+      const original = clean.read(assetsPath + tabs[0]);
+      const enhanced = patched.read(assetsPath + tabs[0]);
+      assert.equal(enhanced.slice(enhanced.indexOf("import{"))
+        .replace(/[\w$]+\([\w$]+\.parentNode,__ocUsageDashboard\([^;]+?__ocUsageMemo\),[\w$]+\),/, ""), original,
+      "Preserve all native Context content, including export and raw messages");
+      const composer = Object.keys(assets).filter(name => name.endsWith(".js") && patched.read(assetsPath + name).includes("__ocMountUsage("));
+      assert.equal(composer.length, 1, "Mount in the real composer only");
+      const nativeComposer = patched.read(assetsPath + composer[0]);
+      assert.match(nativeComposer, /get ocUsageSession\(\)\{return [\w$]+\.ocUsageSession\}/);
+      assert.match(nativeComposer, /([\w$]+)\.ocUsageSession&&__ocMountUsage\([\w$]+,[\w$]+,\1\.ocUsageSession,/);
+      const bridge = patched.read(assetsPath + routeName).match(/ocUsageSession:(\(\)=>([\w$]+)\.session\.data\.isChild\(\)\?void 0:\2\.view\(\)),/);
+      assert.ok(bridge, "Use the mounted session belonging to the composer");
+      let child = false;
+      let active = { id: "first" };
+      const readSession = vm.runInNewContext(bridge[1], { [bridge[2]]: { session: { data: { isChild: () => child } }, view: () => active } });
+      assert.equal(readSession(), active);
+      active = { id: "second" };
+      assert.equal(readSession(), active, "Read the new session when the route is reused");
+      child = true;
+      assert.equal(readSession(), undefined);
+      dashboardRoots.push(tabs[0], composer[0]);
+    }
+    if (version === "2.4.3") assert.equal(dashboardRoots.length, 2, "The 2.4.3 ASAR must include the dashboard and footer");
+    console.log(execFileSync(process.execPath, ["--experimental-vm-modules", "module-link.check.mjs", target,
+      panelName, mainName, routeName, "sidebar-codex.js", "chat-width.js", "voice-input.mjs", "long-text.mjs", ...dashboardRoots], { cwd, encoding: "utf8" }));
     const fileContract = /openLocalFile:([\w$]+)=>void ([\w$]+)\.links\.open\(\{href:\1,session:([\w$]+)\.session\}\)/.test(main)
       && /\.toggleAttribute\([`'"]data-local-links[`'"],!![\w$]+\?\.openLocalFile\)/.test(main);
     assert.equal(patchedMain.includes('__ocBindFileRoot?.('), fileContract, "Bind only known native Markdown contracts");
@@ -584,7 +613,8 @@ if (asarIndex >= 0) {
     adapterDispose();
     }
     const result = patched.read(assetsPath + routeName);
-    assert.equal(result, patchRoute(route));
+    const withoutUsage = result.replace(/ocUsageSession:\(\)=>([\w$]+)\.session\.data\.isChild\(\)\?void 0:\1\.view\(\),/, "");
+    assert.ok(withoutUsage === patchRoute(route), "The usage bridge must be the only change on top of the existing route patch");
     checkTimelineBridge(result);
     assert.ok(result.includes("ui.message.forkMessage"), "Keep official fork action");
     const copyFooter = route.match(/function [\w$]+\(e\)\{(?:(?!function [\w$]+\(e\)\{)[\s\S])*?ui\.message\.copyResponse[\s\S]*?\}\}/)?.[0];

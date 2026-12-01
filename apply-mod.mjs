@@ -47,6 +47,7 @@ import { isModelPickerChunk, patchModelPicker } from "./model-picker-patch.mjs";
 import { resolvePanelSymbols, resolvePanelChunkImport } from "./bundle-symbols.mjs";
 import { hasNativeGoals, prepareGoals, supportsGoals } from "./goal-plugin/deploy.mjs";
 import { patchGoalComposer } from "./goal-composer-patch.mjs";
+import { patchContextDashboard } from "./context-dashboard-patch.mjs";
 import { writeDesktopPatch } from "./desktop-install.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -695,8 +696,7 @@ ${symbols.TextShimmer ? `  ${symbols.TextShimmer} as TextShimmer,` : ""}
     // never guess a session or break the other Mod features for this enhancement.
     console.warn(`[patch] 文件快捷操作未启用：${error.message} 保留原生文件行为及其他增强。`);
   }
-  const patchedMainBuf = Buffer.from(`import "./chat-width.js";\nimport "./voice-input.mjs";\nimport "./long-text.mjs";\nimport "./goal-composer.mjs";\n${fileActionsEnabled ? 'import "./file-actions.mjs";\n' : ''}` + mainSource, "utf8");
-  const patchedRouteBuf = Buffer.from(patchSessionRouteBundle(origRouteSrc), "utf8");
+  let routeSource = patchSessionRouteBundle(origRouteSrc);
   const patchedPanelBuf = Buffer.from(customPanelSrc, "utf8");
 
   const customSidebarSrc = fs.readFileSync(customSidebarPath, "utf8");
@@ -717,6 +717,23 @@ ${symbols.TextShimmer ? `  ${symbols.TextShimmer} as TextShimmer,` : ""}
   const composerFileName = composerFiles[0];
   let composerSource = patchLongTextComposer(readFileFromAsar(payload, assetsMap[composerFileName]).toString("utf8"));
   if (supportsGoals(targetVersion)) composerSource = patchGoalComposer(composerSource, symbols);
+  let contextDashboardFiles = [];
+  try {
+    const dashboard = patchContextDashboard(mainSource, routeSource, composerSource, name => assetsMap[name] &&
+      readFileFromAsar(payload, assetsMap[name]).toString("utf8"), mainFileName, composerFileName, symbols);
+    contextDashboardFiles = [
+      [assetsMap, dashboard.tabName, Buffer.from(dashboard.tab)],
+      ...["context-dashboard.mjs", "context-toolbar.mjs"].map(name => [assetsMap, name, fs.readFileSync(path.join(__dirname, name))]),
+    ];
+    mainSource = dashboard.main;
+    routeSource = dashboard.route;
+    composerSource = dashboard.composer;
+    console.log("[patch] 会话用量仪表盘：输入框底栏、悬浮卡与原生上下文面板。");
+  } catch (error) {
+    console.warn(`[patch] 用量仪表盘未启用：${error.message} 保留原生上下文面板。`);
+  }
+  const patchedMainBuf = Buffer.from(`import "./chat-width.js";\nimport "./voice-input.mjs";\nimport "./long-text.mjs";\nimport "./goal-composer.mjs";\n${fileActionsEnabled ? 'import "./file-actions.mjs";\n' : ''}` + mainSource, "utf8");
+  const patchedRouteBuf = Buffer.from(routeSource);
   const longTextFiles = [
     [assetsMap, "long-text.mjs", fs.readFileSync(path.join(__dirname, "long-text.mjs"))],
     [assetsMap, "goal-composer.mjs", fs.readFileSync(path.join(__dirname, "goal-composer.mjs"))],
@@ -756,6 +773,7 @@ ${symbols.TextShimmer ? `  ${symbols.TextShimmer} as TextShimmer,` : ""}
     [assetsMap, chatWidthFileName, patchedChatWidthBuf],
     ...voiceFiles,
     ...longTextFiles,
+    ...contextDashboardFiles,
   ];
   let currentOffset = payload.length;
   for (const [map, name, buffer] of patchedFiles) {
