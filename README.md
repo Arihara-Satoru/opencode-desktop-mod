@@ -1,8 +1,21 @@
-# OpenCode Desktop Mod
+<p align="center">
+  <img src="docs/images/desktop-mod-mark.svg" width="64" height="64" alt="">
+</p>
 
-为 [OpenCode Desktop](https://opencode.ai/docs/#desktop) 增加会话时间轴、`/btw` 伴侣问答、用量仪表盘和输入增强。
+<h1 align="center">OpenCode Desktop Mod</h1>
 
-[下载最新版](https://github.com/Arihara-Satoru/opencode-desktop-mod/releases/latest) · [快速安装](#快速安装) · [主要功能](#主要功能) · [兼容与排障](#兼容与排障)
+<p align="center">
+  为 <a href="https://opencode.ai/docs/#desktop">OpenCode Desktop</a> 增加会话时间轴、<code>/btw</code> 伴侣问答、用量仪表盘和输入增强。
+</p>
+
+<p align="center">
+  <a href="https://github.com/Arihara-Satoru/opencode-desktop-mod/releases/latest"><img src="https://img.shields.io/github/v/release/Arihara-Satoru/opencode-desktop-mod?style=flat-square&amp;logo=github&amp;logoColor=white&amp;label=Download&amp;color=265b91" height="24" alt="下载最新版"></a>
+  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-18%2B-3e4957?style=flat-square&amp;logo=nodedotjs&amp;logoColor=white" height="24" alt="需要 Node.js 18 或更新版本"></a>
+</p>
+
+<p align="center">
+  <a href="#快速安装">快速安装</a> · <a href="#主要功能">主要功能</a> · <a href="#界面截图">界面截图</a> · <a href="#兼容与排障">兼容与排障</a>
+</p>
 
 ![会话时间轴与 /btw 伴侣面板](docs/images/btw-companion-chat.png)
 
@@ -34,6 +47,35 @@
 | 消息时间与模型 | 用户消息下方按本机时区显示发送时间，精确到秒；模型选择器提供最近使用与收藏。 |
 
 仪表盘设计参考：[AGY Context Dashboard](https://github.com/wycocoyu/agy-context-dashboard)。
+
+## 界面截图
+
+**会话用量仪表盘**：在输入框底栏展开生成速度卡片，可切换会话解码、端到端速率等指标。
+
+![输入框底栏与会话用量仪表盘的生成速度卡片](docs/images/usage-dashboard-in-composer.png)
+
+<details>
+<summary>生成速度卡片特写</summary>
+
+![生成速度卡片特写：端到端速率、趋势及首 Token 延迟](docs/images/usage-speed.png)
+
+</details>
+
+<details>
+<summary>会话时间轴</summary>
+
+![悬停时间轴刻度时显示的轮次摘要和回复标题](docs/images/timeline-scrubber.png)
+
+</details>
+
+<details>
+<summary>分支到新聊天（旧版界面）</summary>
+
+![旧版 Mod 在回复底栏显示的分支按钮](docs/images/branch-to-new-chat.png)
+
+新版 OpenCode 通过原生消息菜单提供会话分支功能。
+
+</details>
 
 ## 兼容与排障
 
