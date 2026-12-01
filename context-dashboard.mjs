@@ -70,7 +70,7 @@ export function summarizeSessionSteps(history, messages, revert) {
   const visible = [...steps.values()].filter(step => !revert || step.id < revert)
     .sort((a, b) => (a.time.created ?? 0) - (b.time.created ?? 0) || a.id.localeCompare(b.id));
   const models = new Map();
-  const context = [], rates = [], firstTimes = [];
+  const context = [], speedTrend = [], firstTimes = [];
   let generated = 0, streamMs = 0, endToEndMs = 0, peak;
   for (const step of visible) {
     const { agent, model, timing, time, tokens } = step;
@@ -88,19 +88,21 @@ export function summarizeSessionSteps(history, messages, revert) {
     generated += tokens.output + tokens.reasoning;
     streamMs += end - time.firstToken;
     endToEndMs += Math.max(end, Number.isFinite(time.completed) ? time.completed : end) - time.created;
-    rates.push(timing.rate);
     firstTimes.push(timing.first);
     peak = Math.max(peak ?? 0, timing.rate);
+    speedTrend.push({ latest: timing.rate, session: generated * 1000 / streamMs,
+      endToEnd: generated * 1000 / endToEndMs, peak });
+    if (speedTrend.length > 24) speedTrend.shift();
   }
   const latestFirst = firstTimes.at(-1);
   firstTimes.sort((a, b) => a - b);
   const mid = Math.floor(firstTimes.length / 2);
   const p50 = firstTimes.length % 2 ? firstTimes[mid] : (firstTimes[mid - 1] + firstTimes[mid]) / 2;
+  const last = speedTrend.at(-1);
   return {
     steps: history ? visible.length : undefined,
-    samples: rates.length, rates: rates.slice(-24), context: context.slice(-60), latestRate: rates.at(-1), latestFirst,
-    generated, streamMs, endToEndMs, rate: streamMs ? generated * 1000 / streamMs : undefined,
-    endToEndRate: endToEndMs ? generated * 1000 / endToEndMs : undefined,
+    samples: firstTimes.length, speedTrend, context: context.slice(-60), latestFirst,
+    generated, streamMs, endToEndMs, rate: last?.session, endToEndRate: last?.endToEnd,
     p50: Number.isFinite(p50) ? p50 : undefined, peak,
     models: [...models.values()].sort((a, b) => b.tokens - a.tokens),
   };

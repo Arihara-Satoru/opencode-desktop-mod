@@ -48,6 +48,7 @@ import { resolvePanelSymbols, resolvePanelChunkImport } from "./bundle-symbols.m
 import { hasNativeGoals, prepareGoals, supportsGoals } from "./goal-plugin/deploy.mjs";
 import { patchGoalComposer } from "./goal-composer-patch.mjs";
 import { patchContextDashboard } from "./context-dashboard-patch.mjs";
+import { patchBrowserLinkMenu } from "./browser-link-menu-patch.mjs";
 import { writeDesktopPatch } from "./desktop-install.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -754,8 +755,24 @@ ${symbols.TextShimmer ? `  ${symbols.TextShimmer} as TextShimmer,` : ""}
   const desktopFiles = header?.files?.out?.files?.main?.files;
   const preloadFiles = header?.files?.out?.files?.preload?.files;
   if (!desktopFiles?.["index.js"] || !preloadFiles?.["index.cjs"]) throw new Error("缺少桌面主进程或 preload，无法接入语音输入。");
+  let desktopEntry = patchVoiceDesktopMain(readFileFromAsar(payload, desktopFiles["index.js"]).toString("utf8"));
+  const browserMenuFiles = [];
+  try {
+    const candidates = Object.entries(desktopFiles)
+      .filter(([name, entry]) => name.endsWith(".js") && entry.offset != null && !entry.unpacked)
+      .map(([name, entry]) => [name, name === "index.js" ? desktopEntry : readFileFromAsar(payload, entry).toString("utf8")])
+      .filter(([, source]) => source.includes("electron-context-menu"));
+    if (candidates.length !== 1) throw new Error("无法唯一定位原生右键菜单模块。");
+    const [name, source] = candidates[0];
+    const patched = patchBrowserLinkMenu(source);
+    if (name === "index.js") desktopEntry = patched;
+    else browserMenuFiles.push([desktopFiles, name, Buffer.from(patched)]);
+    console.log("[patch] 网页链接右键菜单：在默认浏览器中打开。");
+  } catch (error) {
+    console.warn(`[patch] 默认浏览器菜单未启用：${error.message} 保留原生右键菜单。`);
+  }
   const voiceFiles = [
-    [desktopFiles, "index.js", Buffer.from('import "./file-actions-main.mjs";\n' + patchVoiceDesktopMain(readFileFromAsar(payload, desktopFiles["index.js"]).toString("utf8")))],
+    [desktopFiles, "index.js", Buffer.from('import "./file-actions-main.mjs";\n' + desktopEntry)],
     [preloadFiles, "index.cjs", Buffer.concat([readFileFromAsar(payload, preloadFiles["index.cjs"]), Buffer.from("\n" + ["voice-preload.cjs", "file-actions-preload.cjs"].map(name => fs.readFileSync(path.join(__dirname, name), "utf8")).join("\n"))])],
     ...["voice-main.mjs", "voice-shared.mjs", "voice-service.mjs"].map(name => [desktopFiles, name, fs.readFileSync(path.join(__dirname, name))]),
     ...["voice-input.mjs", "voice-recorder.mjs", "voice-shared.mjs", "voice-audio.mjs"].map(name => [assetsMap, name, fs.readFileSync(path.join(__dirname, name))]),
@@ -772,6 +789,7 @@ ${symbols.TextShimmer ? `  ${symbols.TextShimmer} as TextShimmer,` : ""}
     [assetsMap, sidebarFileName, patchedSidebarBuf],
     [assetsMap, chatWidthFileName, patchedChatWidthBuf],
     ...voiceFiles,
+    ...browserMenuFiles,
     ...longTextFiles,
     ...contextDashboardFiles,
   ];

@@ -9,9 +9,47 @@ import { fileURLToPath } from "node:url";
 import { resolvePanelSymbols, resolveTooltipSymbol, resolvePanelChunkImport } from "./bundle-symbols.mjs";
 import { hasNativeGoals, supportsGoals } from "./goal-plugin/deploy.mjs";
 import { createInboxDirectories } from "./inbox-sidebar-patch.mjs";
+import { browserLinkItems, patchBrowserLinkMenu } from "./browser-link-menu-patch.mjs";
 
 const cwd = path.dirname(fileURLToPath(import.meta.url));
 const patcher = fs.readFileSync(path.join(cwd, "apply-mod.mjs"), "utf8");
+{
+  const opened = [], errors = [];
+  const shell = { openExternal: async url => { opened.push(url); } };
+  const dialog = { showErrorBox: (...args) => errors.push(args) };
+  const frame = { url: "oc://renderer/index.html", isDestroyed: () => false };
+  const window = { webContents: { mainFrame: frame } };
+  const linkURL = "https://example.com/path?q=one%20two#details";
+  const properties = { frame, linkURL };
+  const getItems = (params = properties) => browserLinkItems(params, window, "zh", shell, dialog);
+  const [action] = getItems();
+  assert.equal(action.label, "在默认浏览器中打开");
+  assert.deepEqual(opened, [], "Only open on the explicit menu action");
+  await action.click();
+  assert.deepEqual(opened, [linkURL]);
+  for (const href of ["", "https://", "https://[", "file:///C:/test.txt", "mailto:user@example.com", "opencode://session/test", "javascript:void(0)"]) {
+    assert.deepEqual(getItems({ frame, linkURL: href }), [], "Only web links get the external-browser action");
+  }
+  assert.deepEqual(getItems({ ...properties, frame: { ...frame } }), [], "Ignore subframe links");
+  window.webContents.mainFrame = { ...frame, url: "https://example.com/" };
+  await action.click();
+  assert.equal(opened.length, 1, "A menu cannot open a link after its originating frame is replaced");
+  window.webContents.mainFrame = frame;
+  shell.openExternal = async () => { throw new Error("browser not available"); };
+  await getItems({ frame, linkURL: "http://example.com/" })[0].click();
+  assert.equal(errors.length, 1, "Show a dialog if the system cannot open the link");
+
+  const native = 'import{shell as s,dialog as d}from"electron";function getLocale(){return state.locale}let setup=run(function*(){let{default:m}=yield*load(()=>import(`electron-context-menu`));m({labels:{selectAll:`Select All`},append:(a,p)=>p.isEditable?spellcheck():[]})});';
+  const patched = patchBrowserLinkMenu(native);
+  assert.ok(patched.includes('labels:{selectAll:`Select All`}'), "Do not replace the native context menu options");
+  const append = vm.runInNewContext(patched.slice(patched.indexOf("append:") + 7, patched.lastIndexOf("})}")), {
+    URL, s: shell, d: dialog, getLocale: () => "en", spellcheck: () => [{ id: "nativeSpellcheck" }],
+  });
+  assert.deepEqual(Array.from(append(null, { ...properties, isEditable: true }, window), x => x.id),
+    ["nativeSpellcheck", "ocOpenInDefaultBrowser"]);
+  assert.equal(append(null, properties, window)[0].label, "Open in Default Browser");
+  assert.throws(() => patchBrowserLinkMenu(native.replace("p.isEditable", "p.editable")), /无法唯一定位/);
+}
 {
   const entry = (key, directory, server = "local") => ({ key, server, session: { location: { directory } } });
   const mockStorage = new Map();
@@ -294,6 +332,14 @@ if (asarIndex >= 0) {
     apply();
     assert.deepEqual(fs.readFileSync(target), first);
     const patched = archive(first);
+    if (version === "2.4.3") {
+      const files = Object.keys(clean.node("out/main").files);
+      const menu = files.find(name => name.endsWith(".js") && !clean.node(`out/main/${name}`).unpacked &&
+        clean.read(`out/main/${name}`).includes("electron-context-menu"));
+      assert.ok(menu, "Locate the 2.4.3 desktop context menu registration");
+      const menuPath = `out/main/${menu}`;
+      assert.equal(patched.read(menuPath), patchBrowserLinkMenu(clean.read(menuPath)), "Patch the native desktop menu in the ASAR");
+    }
     const patchedMain = patched.read(assetsPath + mainName);
     const dashboardRoots = [];
     assert.ok(!patchedMain.includes("__ocUsagePill("), "Never restore the old above-composer pill");

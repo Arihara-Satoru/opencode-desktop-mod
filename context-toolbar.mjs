@@ -1,6 +1,13 @@
 import { compact, decimal, show, percent, speed, duration, usd, quotaMeters, loadUserTurnIDs, loadSessionSteps, loadChildUsage, loadPeriodUsage, tokenUsage, readUsageSnapshot, openUsageDashboard } from "./context-dashboard.mjs";
 
 const groups = [["speed", "生成速度"], ["tokens", "Token 与缓存"], ["quota", "账户额度"], ["context", "上下文窗口"]];
+const speedModes = {
+  session: { label: "会话解码", trend: "会话累计解码速率", value: stats => stats?.detail?.rate },
+  endToEnd: { label: "端到端速率", trend: "会话累计端到端速率", value: stats => stats?.detail?.endToEndRate },
+  latest: { label: "最新解码", trend: "最近步骤解码速率", value: stats => stats?.detail?.speedTrend.at(-1)?.latest ?? stats?.rates.at(-1) ?? stats?.timing.rate },
+  peak: { label: "解码峰值", trend: "会话解码峰值走势", value: stats => stats?.detail?.peak },
+};
+const speedModeKey = "opencode-desktop-mod.usage-speed-mode";
 const styles = `
 .oc-usage-strip,.oc-usage-pop { --usage-text:var(--v2-text-text-base,#26272a); --usage-muted:var(--v2-text-text-muted,#626770); --usage-line:var(--v2-border-border-base,#e4e5e8); --usage-hover:var(--v2-background-bg-layer-02,#f5f6f7); --usage-blue:var(--v2-state-fg-info,light-dark(#2362a3,#8fc3ff)); --usage-amber:var(--v2-state-fg-warning,light-dark(#8c5a13,#f1bd67)); --usage-red:var(--v2-state-fg-danger,light-dark(#a63e39,#ff9f96)); color:var(--usage-text); font:inherit; font-size:12px; font-variant-numeric:tabular-nums; }
 .oc-usage-strip { display:flex; flex:none; align-items:center; gap:1px; margin-inline-end:7px; white-space:nowrap; line-height:1; }
@@ -46,6 +53,10 @@ const styles = `
 .oc-usage-pop .oc-usage-grid { grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:12px; }
 .oc-usage-pop .oc-usage-grid div { display:grid; }
 .oc-usage-pop .oc-usage-grid dd { text-align:start; font-size:14px; }
+.oc-usage-pop .oc-usage-speed-options { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px; }
+.oc-usage-pop .oc-usage-speed-options button { display:grid; gap:3px; padding:5px 7px; border-radius:6px; text-align:start; box-shadow:inset 0 0 0 1px var(--usage-line); }
+.oc-usage-pop .oc-usage-speed-options button b { font-size:14px; overflow-wrap:anywhere; }
+.oc-usage-pop .oc-usage-speed-options button[aria-pressed=true] { background:color-mix(in srgb,var(--usage-blue) 10%,transparent); box-shadow:inset 0 0 0 1px var(--usage-blue); color:var(--usage-blue); }
 .oc-usage-pop .oc-usage-list { max-height:112px; overflow:auto; }
 .oc-usage-pop .oc-usage-list dt { overflow-wrap:anywhere; }
 .oc-usage-pop .oc-usage-list dd { white-space:nowrap; }
@@ -186,15 +197,28 @@ function renderDetail(doc, kind, stats, quotas, quotaStatus, options) {
     if (options.history === "error") actions(["refresh-steps", "重试读取会话步骤"]);
   };
   if (kind === "speed") {
-    hero(speed(detail?.latestRate ?? timing.rate), "最新解码 · 估算");
-    const trend = detail?.rates ?? rates;
-    if (trend.length > 1) section.append(sparkline(doc, trend, "最近解码速率（tok/s）"));
+    const mode = options.speedMode;
+    const metric = speedModes[mode];
+    hero(speed(metric.value(stats)), `${metric.label} · 估算`);
+    const trend = detail?.speedTrend.map(sample => sample[mode]) ?? (mode === "latest" ? rates : []);
+    if (trend.length > 1) section.append(sparkline(doc, trend, `${metric.trend}（tok/s）`));
+    else if (options.history === "ready") note("至少需要两次速度记录才能绘制趋势。");
     cluster();
-    fields([["会话解码", speed(detail?.rate)], ["端到端速率", speed(detail?.endToEndRate)],
-      ["首 Token（P50 / 最新）", `${duration(detail?.p50)} / ${duration(detail?.latestFirst ?? timing.first)}`],
-      ["解码峰值", speed(detail?.peak)]], "oc-usage-grid");
+    const choices = node(doc, "div", null, "oc-usage-speed-options");
+    choices.setAttribute("role", "group");
+    choices.setAttribute("aria-label", "速度显示口径");
+    for (const [key, metric] of Object.entries(speedModes)) {
+      const button = node(doc, "button");
+      button.type = "button";
+      button.dataset.action = `speed-${key}`;
+      button.setAttribute("aria-pressed", String(key === mode));
+      button.append(node(doc, "span", metric.label), node(doc, "b", speed(metric.value(stats))));
+      choices.append(button);
+    }
+    container.append(choices);
     cluster();
-    fields([["解码 / 端到端耗时", `${duration(detail?.streamMs || undefined)} / ${duration(detail?.endToEndMs || undefined)}`],
+    fields([["首 Token（P50 / 最新）", `${duration(detail?.p50)} / ${duration(detail?.latestFirst ?? timing.first)}`],
+      ["解码 / 端到端耗时", `${duration(detail?.streamMs || undefined)} / ${duration(detail?.endToEndMs || undefined)}`],
       ["样本输出（含推理）", detail?.samples ? show(detail.generated, undefined, " tok") : "—"],
       ["会话样本", `${countLabel} · ${show(detail?.samples)} 次采样`]]);
     historyNote();
@@ -304,8 +328,12 @@ function attachUsageToolbar(controls, track, readSession, isNormal, readModel, l
   const [turnRefresh, refreshTurns] = signal(0);
   const [details, setDetails] = signal();
   const [compactResult, setCompactResult] = signal();
-  const [detailOpen, setDetailOpen] = signal(false);
   let cacheMode = "both", contextBars = false;
+  let speedMode = "latest";
+  try {
+    const saved = win.localStorage.getItem(speedModeKey);
+    if (Object.hasOwn(speedModes, saved)) speedMode = saved;
+  } catch { /* Storage may be unavailable. */ }
   const heading = node(doc, "header");
   const caption = node(doc, "strong");
   const jump = node(doc, "button", "仪表盘 ↗");
@@ -323,7 +351,6 @@ function attachUsageToolbar(controls, track, readSession, isNormal, readModel, l
     }
     selected = anchor = undefined;
     pinned = false;
-    setDetailOpen(false);
     if (restore) trigger?.focus({ preventScroll: true });
   }
 
@@ -350,7 +377,7 @@ function attachUsageToolbar(controls, track, readSession, isNormal, readModel, l
     const scroll = pop.scrollTop;
     const values = details()?.values;
     const options = { history: values?.steps?.status, day: values?.day, month: values?.month,
-      children: values?.children, cacheMode, contextBars, compact: compactState() };
+      children: values?.children, cacheMode, contextBars, speedMode, compact: compactState() };
     caption.textContent = groups.find(([kind]) => kind === selected)?.[1] ?? "会话用量";
     pop.setAttribute("aria-label", caption.textContent);
     for (const section of Array.from(pop.children).slice(1)) section.remove();
@@ -435,10 +462,7 @@ function attachUsageToolbar(controls, track, readSession, isNormal, readModel, l
     anchor = button;
     pinned = lock;
     button.setAttribute("aria-expanded", "true");
-    if (!wasOpen) {
-      pop.showPopover();
-      setDetailOpen(true);
-    }
+    if (!wasOpen) pop.showPopover();
     if (changed) {
       pop.scrollTop = 0;
       if ((kind === "context" || kind === "all") && turnHistory()?.status === "error") refreshTurns(value => value + 1);
@@ -521,7 +545,8 @@ function attachUsageToolbar(controls, track, readSession, isNormal, readModel, l
   }
 
   function updateStrip() {
-    const rate = stats?.timing.rate;
+    const speedMetric = speedModes[speedMode];
+    const rate = speedMetric.value(stats);
     const remaining = quotas[0]?.remaining;
     const context = stats?.usage;
     const set = (kind, label, primary, unit = "", extra = "") => {
@@ -531,7 +556,8 @@ function attachUsageToolbar(controls, track, readSession, isNormal, readModel, l
       item.extra.textContent = extra;
       item.button.setAttribute("aria-label", `${label} ${primary}${unit}${extra}`);
     };
-    set("speed", "生成速度", show(rate, decimal), rate == null ? "" : " tok/s");
+    set("speed", `生成速度 · ${speedMetric.label}`, show(rate, decimal), rate == null ? "" : " tok/s");
+    buttons.get("speed").button.title = `${speedMetric.label} ${speed(rate)}`;
     set("tokens", "累计 Token · 缓存命中率", cacheMode === "hit" ? percent(stats?.total?.hit) : show(stats?.total?.total, compact),
       cacheMode !== "hit" && stats?.total ? " tok" : "", cacheMode !== "both" || stats?.total?.hit == null ? "" : ` · ${percent(stats.total.hit)}`);
     set("quota", "剩余额度", quotas.length ? `${quotas[0].short} ${percent(remaining)}` : "—", "", quotas[1] ? ` · ${quotas[1].short} ${percent(quotas[1].remaining)}` : "");
@@ -565,6 +591,13 @@ function attachUsageToolbar(controls, track, readSession, isNormal, readModel, l
   on(pop, "click", event => {
     const action = event.target.closest("[data-action]")?.dataset.action;
     if (!action) return;
+    if (action.startsWith("speed-")) {
+      const mode = action.slice(6);
+      if (!Object.hasOwn(speedModes, mode) || mode === speedMode) return;
+      speedMode = mode;
+      try { win.localStorage.setItem(speedModeKey, mode); } catch { /* In-memory selection still works. */ }
+      updateStrip();
+    }
     if (action.startsWith("cache-")) { cacheMode = action.slice(6); updateStrip(); }
     if (action === "context-list" || action === "context-bars") { contextBars = action === "context-bars"; updateDetail(); }
     if (action === "refresh-steps") requestDetail("steps");
@@ -620,6 +653,11 @@ function attachUsageToolbar(controls, track, readSession, isNormal, readModel, l
     cleanup(() => { for (const controller of requests.values()) controller.abort(); });
     setDetails(target ? { target, requests, values: {} } : undefined);
     setCompactResult(undefined);
+    if (target && speedMode !== "latest") {
+      queueMicrotask(() => {
+        if (!events.signal.aborted && target === turnTarget()) requestDetail("steps");
+      });
+    }
   });
   let previousTurnTarget, previousRevert;
   effect(() => {
@@ -633,7 +671,9 @@ function attachUsageToolbar(controls, track, readSession, isNormal, readModel, l
         current.requests.get("steps")?.abort();
         return { ...current, values: { ...current.values, steps: undefined } };
       });
-      queueMicrotask(() => { if (!events.signal.aborted && target === turnTarget() && selected) requestDetail("steps"); });
+      queueMicrotask(() => {
+        if (!events.signal.aborted && target === turnTarget() && (selected || speedMode !== "latest")) requestDetail("steps");
+      });
     }
     previousTurnTarget = target;
     previousRevert = revert;
@@ -678,7 +718,7 @@ function attachUsageToolbar(controls, track, readSession, isNormal, readModel, l
     const turnScope = turnTarget();
     const turns = history?.target === turnScope ? history : undefined;
     const detailsScope = details();
-    const steps = detailOpen() && detailsScope?.target === turnScope ? detailsScope?.values.steps?.value : undefined;
+    const steps = detailsScope?.target === turnScope ? detailsScope?.values.steps?.value : undefined;
     stats = readUsageSnapshot(session, lastAssistant, resolveModel, turns?.ids, steps);
     // Track status even before the Context card is opened.
     compactState();

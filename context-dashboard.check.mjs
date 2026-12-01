@@ -160,11 +160,30 @@ test("detail stats span paginated steps, merge live updates and exclude staged u
   assert.equal(result.generated, 30);
   assert.equal(result.rate, 15);
   assert.equal(result.endToEndRate, 6);
+  assert.deepEqual(result.speedTrend, [
+    { latest: 15, session: 15, endToEnd: 7.5, peak: 15 },
+    { latest: 15, session: 15, endToEnd: 6, peak: 15 },
+  ]);
   assert.equal(result.p50, 750);
   assert.equal(result.latestFirst, 1000);
   assert.deepEqual(result.context, [115, 115, 115]);
   assert.deepEqual(result.models, [{ agent: "build", model: "local/example", tokens: 345 }]);
-  assert.equal(summarizeSessionSteps(stored, [live], "msg_2").steps, 1);
+  const reverted = summarizeSessionSteps(stored, [live], "msg_2");
+  assert.equal(reverted.steps, 1);
+  assert.deepEqual(reverted.speedTrend, result.speedTrend.slice(0, 1));
+});
+
+test("speed trends keep cumulative rates and peaks even when old chart points are trimmed", () => {
+  const steps = Array.from({ length: 26 }, (_, index) => {
+    const created = index * 7000;
+    const streamMs = index === 0 ? 500 : 2000;
+    return { id: `msg_${String(index).padStart(2, "0")}`, type: "assistant", tokens,
+      time: { created, firstToken: created + 1000, streamed: created + 1000 + streamMs, completed: created + 1000 + streamMs + 500 } };
+  });
+  const { speedTrend, rate, endToEndRate, peak } = summarizeSessionSteps(new Map(), steps);
+  assert.equal(speedTrend.length, 24);
+  assert.deepEqual(speedTrend[0], { latest: 7.5, session: 10, endToEnd: 5, peak: 30 });
+  assert.deepEqual(speedTrend.at(-1), { latest: 7.5, session: rate, endToEnd: endToEndRate, peak });
 });
 
 test("Token card uses local day and month boundaries and direct-child session totals", async () => {
