@@ -127,12 +127,12 @@ export function patchInboxSidebar(source, signal) {
   const nav = inbox.match(navigation);
   const model = recentMatch[1];
   const modelMatch = inbox.match(new RegExp(`([\\w$]+)=([\\w$]+)=>[\\w$]+\\.pinned\\([\\w$]+\\(\\2\\)\\),${model.replaceAll("$", "\\$")}=([\\w$]+)\\(\\(\\)=>`));
-  const settled = inbox.match(/([\w$]+)=([\w$]+)\.filter\(([\w$]+)=>\3\.status===`done`\|\|\3\.status===`failed`\|\|\3\.status===`ready`\)\.toSorted\(\(([\w$]+),([\w$]+)\)=>\(\5\.since\?\?0\)-\(\4\.since\?\?0\)\),([\w$]+)=\[\.\.\.([\w$]+),\.\.\.([\w$]+)\.recentExpanded\?\1:\1\.slice\(0,([\w$]+)\)\]/);
+  const settled = inbox.match(/([\w$]+)=([\w$]+)\.filter\(([\w$]+)=>(?:\()?\3\.status===`done`\|\|\3\.status===`failed`\|\|\3\.status===`ready`(\)&&[\w$]+\(\3\.session,\3\.since,[\w$]+\(\3\)\))?\)\.toSorted\(\(([\w$]+),([\w$]+)\)=>\(\6\.since\?\?0\)-\(\5\.since\?\?0\)\),([\w$]+)=\[\.\.\.([\w$]+),\.\.\.([\w$]+)\.recentExpanded\?\1:\1\.slice\(0,([\w$]+)\)\]/);
   const working = inbox.match(/([\w$]+)=([\w$]+)\.filter\(([\w$]+)=>\3\.status===`working`\)\.toSorted\(([\w$]+)\)/);
-  const shown = inbox.match(/(=\[\.\.\.[\w$]+,\.\.\.([\w$]+)),\.\.\.([\w$]+)(,\.\.\.[\w$]+\.archivedExpanded\?)/);
+  const shown = inbox.match(/(=\[\.\.\.[\w$]+,\.\.\.([\w$]+)),\.\.\.([\w$]+)(,\.\.\.[\w$]+(?:\.archivedExpanded\?|\];return\{needs:))/);
   const refs = row?.[0] && inbox.slice(row.index + row[0].length).match(/^([\w$]+)=>\{([\w$]+)\.set\(([\w$]+),\1\),([\w$]+)\(\(\)=>\2\.get\(\3\)===\1&&\2\.delete\(\3\)\)\}/);
   if (!row || !section || !nav || !modelMatch || !settled || !working || !shown || !refs) return source;
-  const [, candidates, active, , , , recentList, pins, state, limit] = settled;
+  const [, candidates, active, entry, cutoff, , , recentList, pins, state, limit] = settled;
   const [, workingList, workingActive, , compareWorking] = working;
   const [, element, rowRefs, key, cleanup] = refs;
   const allEntries = inbox.match(/\(\(\)=>\{let ([\w$]+)=[\w$]+\.entries\(\),[\w$]+=new Map\([\w$]+\([\w$]+\.state\)/)?.[1];
@@ -189,7 +189,9 @@ export function patchInboxSidebar(source, signal) {
   const [renderRows, list] = row.slice(1, 3);
   // Keep running sessions in the main list even outside the recent cutoff.
   // Sort the directory list by session activity, independent of the run timer.
-  inbox = inbox.replace(settled[0], `${candidates}=${active}.filter(entry=>[\`done\`,\`failed\`,\`ready\`,\`working\`].includes(entry.status))` +
+  const settledStatus = `[\`done\`,\`failed\`,\`ready\`].includes(${entry}.status)`;
+  const eligible = cutoff ? `(${settledStatus}${cutoff.slice(1)})` : settledStatus;
+  inbox = inbox.replace(settled[0], `${candidates}=${active}.filter(${entry}=>${entry}.status===\`working\`||${eligible})` +
     `.toSorted((a,b)=>(b.session.time.idle??b.session.time.updated)-(a.session.time.idle??a.session.time.updated)),` +
     `${recentList}=[...${pins},...${state}.recentExpanded?${candidates}:${candidates}.filter((entry,index)=>index<${limit}||entry.status===\`working\`)]`);
   inbox = inbox.replace(working[0], `${workingList}=${allEntries}.filter(entry=>entry.status===\`working\`&&!${archived}(entry)).toSorted(${compareWorking})`);

@@ -395,9 +395,11 @@ if (asarIndex >= 0) {
       assert.equal(readSession(), undefined);
       dashboardRoots.push(tabs[0], composer[0]);
     }
-    if (version === "2.4.3") assert.equal(dashboardRoots.length, 2, "The 2.4.3 ASAR must include the dashboard and footer");
+    if (["2.4.3", "2.4.4"].includes(version)) assert.equal(dashboardRoots.length, 2, "Install the dashboard and footer");
+    const modelPickerRoots = Object.keys(assets).filter(name => name.endsWith(".js") && patched.read(assetsPath + name).includes("/*oc-model-picker*/"));
+    if (version === "2.4.4") assert.equal(modelPickerRoots.length, 2, "Patch and link both halves of the split model picker");
     console.log(execFileSync(process.execPath, ["--experimental-vm-modules", "module-link.check.mjs", target,
-      panelName, mainName, routeName, "sidebar-codex.js", "chat-width.js", "voice-input.mjs", "long-text.mjs", ...dashboardRoots], { cwd, encoding: "utf8" }));
+      panelName, mainName, routeName, "sidebar-codex.js", "chat-width.js", "voice-input.mjs", "long-text.mjs", ...dashboardRoots, ...modelPickerRoots], { cwd, encoding: "utf8" }));
     const fileContract = /openLocalFile:([\w$]+)=>void ([\w$]+)\.links\.open\(\{href:\1,session:([\w$]+)\.session\}\)/.test(main)
       && /\.toggleAttribute\([`'"]data-local-links[`'"],!![\w$]+\?\.openLocalFile\)/.test(main);
     assert.equal(patchedMain.includes('__ocBindFileRoot?.('), fileContract, "Bind only known native Markdown contracts");
@@ -542,12 +544,19 @@ if (asarIndex >= 0) {
       const waiting = inboxModel[0].match(/\.filter\(([\w$]+)\)\.toSorted\(\([\w$]+,[\w$]+\)=>\([\w$]+\.since\?\?1\/0\)/);
       const recentLimit = inboxModel[0].match(/([\w$]+)\.recentExpanded\?[\w$]+:[\w$]+\.filter\(\(entry,index\)=>index<([\w$]+)/);
       assert.ok(archived && waiting && recentLimit, "Resolve the patched model's native dependencies");
-      const row = (key, updated, status = "ready", archived = false) => ({ key, status, session: { time: { updated, idle: updated, archived: archived ? 1 : undefined } } });
+      const row = (key, updated, status = "ready", archived = false) => ({ key, status, ctx: { sdk: { scope: "local" } }, session: { time: { updated, created: updated, idle: updated, archived: archived ? 1 : undefined } } });
       const pinned = row("pin", 4, "working");
       const active = row("active", 2);
       const entries = [pinned, row("newer", 3), active, row("older", 1), row("archived", 5, "working", true)];
       const state = { recentExpanded: false, archivedExpanded: true };
-      const readModel = vm.runInNewContext(`const ${inboxModel[0]};${model}`, {
+      const cutoffs = inboxModel[0].match(/\.serverCutoffs\?\.\[[\w$]+\.ctx\.sdk\.scope\][\s\S]+?&&([\w$]+)\([\w$]+\.session,[\w$]+\.since,[\w$]+\([\w$]+\)\)[\s\S]+?\.selected\([\w$]+\)\|\|([\w$]+)\([\w$]+\.session,/);
+      const cutoffFns = cutoffs?.slice(1).map(name => {
+        const fn = main.slice(main.indexOf(`function ${name}(`)).match(/^function [\w$]+\([^)]*\)\{[^{}]*\}/)?.[0];
+        assert.ok(fn, `Locate native cutoff function ${name}`);
+        return fn;
+      }) ?? [];
+      if (main.includes('`serverCutoffs`')) assert.ok(cutoffs, "Keep native server cutoffs for settled and archived sessions");
+      const readModel = vm.runInNewContext(`${cutoffFns.join("\n")}\nconst ${inboxModel[0]};${model}`, {
         [memo]: fn => fn, [inbox]: { entries: () => entries, selected: item => item === active },
         [pinRefs]: () => [pinned], [pins]: {}, [pinKey]: item => item.key,
         [archived[1]]: item => Boolean(item.session.time.archived), [archived[2]]: () => 0,
@@ -568,11 +577,16 @@ if (asarIndex >= 0) {
       entries.find(item => item.key === "older").status = "working";
       assert.equal(keys(readModel().recent), "pin,newer,active,older", "A run beyond the recent limit remains visible above");
       assert.equal(readModel().more, false, "Do not offer more if every session is already displayed");
+      if (cutoffs) {
+        state.serverCutoffs = { local: 10 };
+        assert.equal(keys(readModel().recent), "pin,active,older", "Old settled rows respect the cutoff, but existing Working rows stay visible");
+        assert.equal(keys(readModel().archived), "", "Old archived sessions respect the cutoff too");
+      }
       assert.match(patchedMain, /return \[\.\.\.new Set\(\[.*?\.\.\.__ocDirectories\.visible\(\)/);
       assert.equal([...patchedMain.matchAll(/rows:\(\)=>[\w$]+\((?:\(\)=>[\w$]+\(\)\.working|[\w$]+),false,true\)/g)].length, 2);
       if (main.includes(".setRemovedSessionSuccessor(")) {
         const navigation = patchedMain.match(/([\w$]+)=(\(\)=>\{let ([\w$]+)=([\w$]+)\(\),([\w$]+)=([\w$]+)\(\);return \[\.\.\.new Set\(\[\.\.\.\3\.current,\.\.\.\3\.needs,\.\.\.__ocDirectories\.visible\(\),[\s\S]{0,300}?\.map\([\w$]+=>[\w$]+\.key\)\)\]\})/);
-        assert.ok(navigation, "Find 2.4.3's shared navigation and successor order");
+        assert.ok(navigation, "Find the shared navigation and successor order");
         const [, navigationKey, navigate, , modelRead, , workingRead] = navigation;
         const callback = patchedMain.match(/\.setRemovedSessionSuccessor\((([\w$]+)=>\{let ([\w$]+)=[\w$]+=>[\s\S]{0,300}?if\(!([\w$]+)\|\|!\3\(\4\.entry\)\)return!1;let [\w$]+=new Set\(([\w$]+)\(\)\),[\w$]+=([\w$]+)\(\4\.keys,\4\.entry\.key,[\s\S]{0,300}?return!![\w$]+&&[\s\S]{0,150}?return [\w$]+\?\(([\w$]+)\.open\([\w$]+\),!0\):!1\})\)/);
         assert.ok(callback && callback[5] === navigationKey, "The native successor reads the same patched navigation order");
@@ -588,10 +602,15 @@ if (asarIndex >= 0) {
         let directories = [a, hidden, next];
         let openedKey;
         const side = navigate.match(/\.\.\.([\w$]+)\(\)\?\[\]:/)[1];
-        const expanded = navigate.match(/([\w$]+)\.archivedExpanded/)[1];
+        const expanded = navigate.match(/([\w$]+)\.archivedExpanded/)?.[1];
+        const archiveRows = navigate.match(/\?\[\]:[\w$]+,\.\.\.([\w$]+)\(\),\.\.\.[\w$]+\(\)\?/)?.[1];
+        assert.ok(expanded || archiveRows, "Keep the official archived row selector in navigation");
+        const peek = { key: "open-archived" };
+        let archivedVisible = [];
         const runtime = vm.runInNewContext(`${successor};const ${navigationKey}=${navigate};({keys:${navigationKey},remove:${successorCallback}})`, {
           [modelRead]: () => ({ current: [], needs: [], archived: [] }), [workingRead]: () => [next, otherRun],
-          [side]: () => true, [expanded]: { archivedExpanded: false },
+          [side]: () => true,
+          ...(expanded ? { [expanded]: { archivedExpanded: false } } : { [archiveRows]: () => archivedVisible }),
           __ocDirectories: { visible: () => directories },
           [snapshot]: { entry: a, keys: ["a", "hidden", "next", "other-run"] },
           [inboxApi]: { byKey: () => byKey, open: row => { openedKey = row.key; } },
@@ -600,6 +619,10 @@ if (asarIndex >= 0) {
         directories = [next];
         assert.equal(runtime.remove({ server: "local", sessionIDs: ["a"] }), true);
         assert.equal(openedKey, "next", "Archiving the current session skips rows in collapsed directory groups");
+        if (!expanded) {
+          archivedVisible = [peek];
+          assert.equal(runtime.keys().join(","), "next,open-archived,other-run", "Keep the selected archived row in navigation while Archived is collapsed");
+        }
       }
       for (const pattern of [/onArchive:\(\)=>void [\w$]+\.archive\([\w$]+\(\)\)/, /onUnarchive:\(\)=>void [\w$]+\.unarchive\([\w$]+\(\)\)/, /\.plural\(`sidebar\.inbox\.elapsed\.days`,Math\.floor/]) {
         const native = main.match(pattern)?.[0];

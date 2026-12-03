@@ -43,7 +43,7 @@ import { patchVoiceDesktopMain } from "./voice-patch.mjs";
 import { patchFileActionsRenderer } from "./file-actions-patch.mjs";
 import { patchInboxSidebar } from "./inbox-sidebar-patch.mjs";
 import { patchLongTextComposer } from "./long-text-patch.mjs";
-import { isModelPickerChunk, patchModelPicker } from "./model-picker-patch.mjs";
+import { isModelPickerChunk, patchModelPicker, patchSplitModelPicker } from "./model-picker-patch.mjs";
 import { resolvePanelSymbols, resolvePanelChunkImport } from "./bundle-symbols.mjs";
 import { hasNativeGoals, prepareGoals, supportsGoals } from "./goal-plugin/deploy.mjs";
 import { patchGoalComposer } from "./goal-composer-patch.mjs";
@@ -751,11 +751,16 @@ ${symbols.TextShimmer ? `  ${symbols.TextShimmer} as TextShimmer,` : ""}
     !name.startsWith('main-') && isModelPickerChunk(readFileFromAsar(payload, assetsMap[name]).toString('utf8')));
   if (modelPickerFiles.length !== 1) throw new Error('无法唯一定位原生模型选择器，未写入补丁。');
   const modelPickerFile = modelPickerFiles[0];
+  const readAsset = name => assetsMap[name] && readFileFromAsar(payload, assetsMap[name]).toString('utf8');
+  const pickerSource = modelPickerFile === composerFileName ? composerSource : readAsset(modelPickerFile);
+  const splitPicker = patchSplitModelPicker(pickerSource, readAsset);
+  const patchedPicker = Buffer.from(splitPicker?.dialog ?? patchModelPicker(pickerSource));
   if (modelPickerFile === composerFileName) {
-    longTextFiles[2][2] = Buffer.from(patchModelPicker(composerSource));
+    longTextFiles[2][2] = patchedPicker;
   } else {
-    longTextFiles.push([assetsMap, modelPickerFile, Buffer.from(patchModelPicker(readFileFromAsar(payload, assetsMap[modelPickerFile]).toString('utf8')))]);
+    longTextFiles.push([assetsMap, modelPickerFile, patchedPicker]);
   }
+  if (splitPicker) longTextFiles.push([assetsMap, splitPicker.file, Buffer.from(splitPicker.helper)]);
   console.log(`[patch] 模型快捷分组保留完整提供商列表: ${modelPickerFile}`);
   console.log(`[patch] 长文本附件模块: ${composerFileName}`);
 
