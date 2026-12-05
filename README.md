@@ -79,7 +79,7 @@
 
 ## 兼容与排障
 
-- **OpenCode Desktop 2.4.3、2.4.4（Windows）**通过官方 `app.asar` 副本集成检查。其他版本若不匹配，以安装日志为准。
+- **OpenCode Desktop 2.4.3–2.4.5（Windows）**通过官方 `app.asar` 副本集成检查。其他版本若不匹配，以安装日志为准。
 - 官方更新可能覆盖补丁。更新 Mod 后，完全退出客户端再重新安装；如果客户端启动失败，先还原官方版。
 - 安装在非默认路径时，将环境变量 `OPENCODE_ASAR_PATH` 指向官方安装目录内的 `app.asar`，再运行安装或还原脚本。
 - OpenCode 2.4+ 使用[官方 `/goal`](docs/opencode-2.4.0-guide.md)；2.2.7–2.3.x 使用随包附带的 [Mod 目标插件](goal-plugin/README.md)。两者的目标记录不互通。

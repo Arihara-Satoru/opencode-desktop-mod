@@ -395,9 +395,9 @@ if (asarIndex >= 0) {
       assert.equal(readSession(), undefined);
       dashboardRoots.push(tabs[0], composer[0]);
     }
-    if (["2.4.3", "2.4.4"].includes(version)) assert.equal(dashboardRoots.length, 2, "Install the dashboard and footer");
+    if (["2.4.3", "2.4.4", "2.4.5"].includes(version)) assert.equal(dashboardRoots.length, 2, "Install the dashboard and footer");
     const modelPickerRoots = Object.keys(assets).filter(name => name.endsWith(".js") && patched.read(assetsPath + name).includes("/*oc-model-picker*/"));
-    if (version === "2.4.4") assert.equal(modelPickerRoots.length, 2, "Patch and link both halves of the split model picker");
+    if (["2.4.4", "2.4.5"].includes(version)) assert.equal(modelPickerRoots.length, 2, "Patch and link both halves of the split model picker");
     console.log(execFileSync(process.execPath, ["--experimental-vm-modules", "module-link.check.mjs", target,
       panelName, mainName, routeName, "sidebar-codex.js", "chat-width.js", "voice-input.mjs", "long-text.mjs", ...dashboardRoots, ...modelPickerRoots], { cwd, encoding: "utf8" }));
     const fileContract = /openLocalFile:([\w$]+)=>void ([\w$]+)\.links\.open\(\{href:\1,session:([\w$]+)\.session\}\)/.test(main)

@@ -1,14 +1,16 @@
 const filter = /\.\.\.([\w$]+)\.groups\.flatMap\(([\w$]+)=>\{let ([\w$]+)=\2\.items\.filter\(([\w$]+)=>!([\w$]+)\.has\(([\w$]+)\(\4\)\)\);return \3\.length>0\?\[\{\.\.\.\2,items:\3\}\]:\[\]\}\)/g;
 const rows = /([\w$]+)\(\)\.flatMap\(([\w$]+)=>\2\.items\.map\(([\w$]+)=>\(\{id:([\w$]+)\(\3\),item:\3,group:\2\}\)\)\)/g;
 const memoRows = /([\w$]+)\(\)\.flatMap\(([\w$]+)=>\2\.items\.map\(([\w$]+)=>\{let ([\w$]+)=([\w$]+)\.get\(([\w$]+)\(\3\)\);return \4\?\.item===\3&&\4\.section===\2\.category&&\4\.title===\2\.title\?\4:\{id:\6\(\3\),item:\3,section:\2\.category,title:\2\.title\}\}\)\)/g;
-const sectionRows = /([\w$]+)\(\)\.flatMap\(([\w$]+)=>\2\.items\.map\(([\w$]+)=>\{let ([\w$]+)=([\w$]+)\.get\(([\w$]+)\(\3\)\);return \4\?\.item===\3&&\4\.section===\2\.key&&\4\.list===\2\.list&&\4\.workspace===\2\.workspace\?\4:\{id:\6\(\3\),item:\3,section:\2\.key,list:\2\.list,workspace:\2\.workspace\}\}\)\)/g;
-const splitInput = /,([\w$]+)=new Set\(\[\.\.\.[\w$]+,\.\.\.[\w$]+\.map\([\w$]+\)\]\),([\w$]+)=([\w$]+)\(([\w$]+)\.groups\.map\(([\w$]+)=>\(\{\.\.\.\5,items:\5\.items\.filter\(([\w$]+)=>!\1\.has\([\w$]+\(\6\)\)\)\}\)\)\)(?=,[\w$]+=new Set)/g;
+const workspaceRows = /([\w$]+)\(\)\.flatMap\(([\w$]+)=>\2\.items\.map\(([\w$]+)=>\{let ([\w$]+)=([\w$]+)\.get\(([\w$]+)\(\3\)\);return \4\?\.item===\3&&\4\.section===\2\.key&&\4\.list===\2\.list&&\4\.workspace===\2\.workspace\?\4:\{id:\6\(\3\),item:\3,section:\2\.key,list:\2\.list,workspace:\2\.workspace\}\}\)\)/g;
+const flatProviderRows = new RegExp(workspaceRows.source.replace('&&\\4\\.workspace===\\2\\.workspace', '').replace(',workspace:\\2\\.workspace', ''), 'g');
+const splitInput = /,([\w$]+)=new Set\(\[\.\.\.[\w$]+,\.\.\.[\w$]+\.map\([\w$]+\)\]\),([\w$]+)=([\w$]+)\(([\w$]+)\.groups\.map\(([\w$]+)=>\(\{\.\.\.\5,items:\5\.items\.filter\(([\w$]+)=>!\1\.has\([\w$]+\(\6\)\)\)\}\)\)\)(?=,[\w$]+=new Set|;return\[)/g;
+const splitRows = source => [...source.matchAll(workspaceRows), ...source.matchAll(flatProviderRows)];
 
 export function patchSplitModelPicker(dialog, readChunk) {
-  const mappings = [...dialog.matchAll(sectionRows)];
+  const mappings = splitRows(dialog);
   if (!dialog.includes('dialog.model.group.free') || !mappings.length) return;
   const [mapping] = mappings;
-  const [, sections, , , , , modelKey] = mapping;
+  const [originalRows, sections, section, item, row, cache, modelKey] = mapping;
   const beforeRows = dialog.slice(0, mapping.index);
   const controller = beforeRows.match(new RegExp(`${escapeRegExp(sections)}=[\\w$]+\\(\\(\\)=>([\\w$]+)\\(\\{groups:`))?.[1];
   const list = rowList(beforeRows);
@@ -29,10 +31,16 @@ export function patchSplitModelPicker(dialog, readChunk) {
   if (!fn || splits.length !== 1 || !helper.slice(helper.lastIndexOf('function ', splits[0].index), splits[0].index).startsWith(`function ${fn}(`)) {
     throw new Error('无法安全定位新版模型选择器的 Free 分组，未写入补丁。');
   }
+  // Keep the native row shape and memo comparison in both the nested (2.4.4)
+  // and flat (2.4.5) layouts. Only the row identity becomes section-scoped.
+  const key = `${modelKey}(${item})`;
+  const patchedRows = originalRows
+    .replace(`let ${row}=${cache}.get(${key});`, () => `let __oc_row=JSON.stringify([${section}.key,${key}]),${row}=${cache}.get(__oc_row);`)
+    .replace(`{id:${key},`, '{id:__oc_row,');
   return {
     file,
     helper: helper.replace(splitInput, ',$2=$3($4.groups)/*oc-model-picker*/'),
-    dialog: dialog.replace(sectionRows, '$1().flatMap($2=>$2.items.map($3=>{let __oc_row=JSON.stringify([$2.key,$6($3)]),$4=$5.get(__oc_row);return $4?.item===$3&&$4.section===$2.key&&$4.list===$2.list&&$4.workspace===$2.workspace?$4:{id:__oc_row,item:$3,section:$2.key,list:$2.list,workspace:$2.workspace}}))/*oc-model-picker*/')
+    dialog: dialog.replace(originalRows, () => `${patchedRows}/*oc-model-picker*/`)
       .replace(selected, (all, binding, row) => all.replace(`${row}.model.id`, `${modelKey}(${row}.model.item)`))
       .replace(favorites[0][0], favoriteNavigation(list, favorites[0])),
   };
@@ -52,7 +60,7 @@ function favoriteNavigation(list, [, widget, key, item, dispatch]) {
 export function isModelPickerChunk(source) {
   return source.includes('dialog.model.recent') &&
     (source.includes('/*oc-model-picker*/') || [...source.matchAll(filter)].length > 0 ||
-      (source.includes('dialog.model.group.free') && [...source.matchAll(sectionRows)].length > 0));
+      (source.includes('dialog.model.group.free') && splitRows(source).length > 0));
 }
 
 // Keep shortcut sections independent from the configured provider lists.

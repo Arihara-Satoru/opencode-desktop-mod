@@ -51,24 +51,29 @@ const dialog = `import{p as build}from"./sections.js";
 const title="dialog.model.group.free",recent="dialog.model.recent";
 function key(e){return e.provider+":"+e.id}
 function dialog(input,memo,match,widget,dispatch){let groups=memo(()=>build({groups:input.groups,favorites:input.favorites,recent:input.recent,searching:input.searching})),rows=memo(e=>{let t=new Map(e.map(e=>[e.id,e]));return groups().flatMap(e=>e.items.map(n=>{let r=t.get(key(n));return r?.item===n&&r.section===e.key&&r.list===e.list&&r.workspace===e.workspace?r:{id:key(n),item:n,section:e.key,list:e.list,workspace:e.workspace}}))},[]),favorite=e=>{widget?.setActive(key(e)),dispatch({type:\`keyboard\`,id:key(e),repeat:!1})},selected=e=>{let i=()=>match(e.model.id),a=()=>e.attrs[\`data-active\`];return i()};return{rows,favorite,selected}}`;
-assert.ok(isModelPickerChunk(dialog));
-assert.throws(() => patchSplitModelPicker(dialog, () => undefined), /未写入补丁/);
-const splitPicker = patchSplitModelPicker(dialog, file => file === 'sections.js' ? helper : undefined);
-const build = vm.runInNewContext(splitPicker.helper.replace('export{sections as p};', 'sections'));
-const makeDialog = vm.runInNewContext(splitPicker.dialog.replace(/^import[^\n]+/, '') + ';dialog', { build });
 const free = { provider: 'one', id: 'free', free: true }, hidden = { provider: 'one', id: 'hidden' };
-const input = { groups: [{ category: 'one', items: [a, b, free] }], favorites: [a, hidden], recent: [a, free, hidden] };
-const splitDialog = makeDialog(input, (reduce, previous = undefined) => () => previous = reduce(previous),
-  key => key === 'one:a', { active: () => ({ id: active }), setActive: id => { active = id; } }, event => { dispatched = event; });
-const splitItems = splitDialog.rows();
-assert.equal(splitItems.map(row => `${row.section}:${row.item.id}`).join(','), 'favorite:a,recent:free,one:a,one:b,free:free');
-assert.equal(new Set(splitItems.map(row => row.id)).size, splitItems.length);
-assert.equal(splitDialog.rows()[2], splitItems[2]);
-assert.ok(splitDialog.selected({ model: splitItems[2], attrs: {} }));
-active = splitItems[0].id;
-input.favorites = [hidden];
-splitDialog.favorite(a);
-assert.equal(dispatched.id, splitDialog.rows().find(row => row.section === 'recent' && row.item === a).id);
-input.searching = true;
-assert.equal(splitDialog.rows().map(row => row.section).join(','), 'one,one,free');
+const flatDialog = dialog.replace('&&r.workspace===e.workspace', '').replace(',workspace:e.workspace', '');
+const flatHelper = helper.replace(',m=new Set;return [', ';return[');
+for (const [source, sections, workspace] of [[dialog, helper, true], [flatDialog, flatHelper, false]]) {
+  assert.ok(isModelPickerChunk(source));
+  assert.throws(() => patchSplitModelPicker(source, () => undefined), /未写入补丁/);
+  const splitPicker = patchSplitModelPicker(source, file => file === 'sections.js' ? sections : undefined);
+  const build = vm.runInNewContext(splitPicker.helper.replace('export{sections as p};', 'sections'));
+  const makeDialog = vm.runInNewContext(splitPicker.dialog.replace(/^import[^\n]+/, '') + ';dialog', { build });
+  const input = { groups: [{ category: 'one', items: [a, b, free] }], favorites: [a, hidden], recent: [a, free, hidden] };
+  const splitDialog = makeDialog(input, (reduce, previous = undefined) => () => previous = reduce(previous),
+    key => key === 'one:a', { active: () => ({ id: active }), setActive: id => { active = id; } }, event => { dispatched = event; });
+  const splitItems = splitDialog.rows();
+  assert.equal(splitItems.map(row => `${row.section}:${row.item.id}`).join(','), 'favorite:a,recent:free,one:a,one:b,free:free');
+  assert.equal(new Set(splitItems.map(row => row.id)).size, splitItems.length);
+  assert.equal(Object.hasOwn(splitItems[2], 'workspace'), workspace, 'Keep the native row shape');
+  assert.equal(splitDialog.rows()[2], splitItems[2]);
+  assert.ok(splitDialog.selected({ model: splitItems[2], attrs: {} }));
+  active = splitItems[0].id;
+  input.favorites = [hidden];
+  splitDialog.favorite(a);
+  assert.equal(dispatched.id, splitDialog.rows().find(row => row.section === 'recent' && row.item === a).id);
+  input.searching = true;
+  assert.equal(splitDialog.rows().map(row => row.section).join(','), 'one,one,free');
+}
 console.log('Model picker checks passed');
