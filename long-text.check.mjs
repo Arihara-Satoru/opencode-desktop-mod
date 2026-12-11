@@ -7,7 +7,7 @@ import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { prepareLongText, shouldAttachText, textDataUri, insertTextCard, isTextCard, textCardContent, FILE_CHAR_LIMIT, FILE_LINE_LIMIT } from "./long-text.mjs";
-import { patchLongTextComposer } from "./long-text-patch.mjs";
+import { isLongTextEditorChunk, patchLongTextComposer, patchLongTextEditor, patchLongTextSend } from "./long-text-patch.mjs";
 
 assert.equal(shouldAttachText("短消息"), false);
 assert.equal(shouldAttachText("a".repeat(FILE_CHAR_LIMIT - 1)), false);
@@ -124,6 +124,32 @@ for (const item of [...compactRefs.files, ...compactRefs.agents, ...compactRefs.
 const shifted = { ...cardSerialized, text: `session-ref ${cardSerialized.text}`, displayText: `session-ref ${cardSerialized.displayText}`,
   files: cardSerialized.files.map(file => ({ ...file, mention: { ...file.mention, start: file.mention.start + 12, end: file.mention.end + 12 } })) };
 assert.equal(prepareLongText(shifted, { text: cardSerialized.text, prompt: emptyCard.parts }).displayText, "session-ref");
+// Since 2.4.6, path attachment pills carry their own inline mention ranges.
+// Image pills use file.mention; both must still point to the rendered label.
+const withNativeAttachments = {
+  ...cardSerialized,
+  text: `${cardSerialized.text}@notes.md @image.png`,
+  displayText: `${cardSerialized.displayText}@notes.md @image.png`,
+  attachments: [{ path: "/notes.md", name: "notes.md", mentions: [
+    { start: cardSerialized.displayText.length, end: cardSerialized.displayText.length + 9, text: "@notes.md" },
+  ] }],
+  files: [...cardSerialized.files, { uri: "data:image/png;base64,eA==", name: "image.png", mention: {
+    start: cardSerialized.displayText.length + 10, end: cardSerialized.displayText.length + 20, text: "@image.png",
+  } }],
+};
+const compactAttachments = prepareLongText(withNativeAttachments, { text: withNativeAttachments.text, prompt: emptyCard.parts });
+assert.equal(compactAttachments.displayText, "@notes.md @image.png");
+assert.equal(compactAttachments.files[0].uri, card.url);
+assert.equal(compactAttachments.attachments[0].path, "/notes.md");
+for (const mention of [...compactAttachments.attachments[0].mentions, compactAttachments.files[1].mention]) {
+  assert.equal(compactAttachments.displayText.slice(mention.start, mention.end), mention.text);
+}
+const longWithPath = { ...plainSerialized, text: `${originalText}@notes.md`, displayText: `${originalText}@notes.md`,
+  attachments: [{ path: "/notes.md", mentions: [{ start: originalText.length, end: originalText.length + 9, text: "@notes.md" }] }] };
+const convertedWithPath = prepareLongText(longWithPath, { text: longWithPath.text });
+assert.equal(convertedWithPath.displayText, "@notes.md");
+assert.equal(convertedWithPath.attachments[0].mentions[0].start, 0);
+assert.equal(longWithPath.attachments[0].mentions[0].start, originalText.length);
 const mixed = insertTextCard([textPart("y".repeat(FILE_CHAR_LIMIT))], originalText, 0, 0, "mixed");
 const mixedSerialized = serializeDraft(mixed.parts);
 const mixedResult = prepareLongText(mixedSerialized, { text: mixedSerialized.text, prompt: mixed.parts });
@@ -146,7 +172,7 @@ const sandbox = {
   __oc_prepare_long_text: (data, prompt) => { prepared++; assert.equal(prompt.id, "msg"); return { ...data, text: "attachment", displayText: "compact" }; },
 };
 vm.createContext(sandbox);
-vm.runInContext(patched.replace(/^import[^\n]+\n/, "") + ";globalThis.sendPrompt=send;", sandbox);
+vm.runInContext(patched.replace(/^import[^\n]+\n/gm, "") + ";globalThis.sendPrompt=send;", sandbox);
 await sandbox.sendPrompt({ data: { session: { prompt: async data => { sent++; assert.equal(data.text, "attachment"); assert.equal(data.metadata.displayText, "compact"); if (sent === 1) throw Error("retry"); } } } }, { id: "msg" });
 assert.equal(prepared, 1, "Prepare once before the native delivery retry");
 assert.equal(sent, 2);
@@ -157,6 +183,16 @@ sandbox.__oc_bind_long_text = (node, controller) => { assert.equal(node, editorN
 const boundController = vm.runInContext("controller()", sandbox);
 boundController.setEditor(editorNode);
 assert.equal(bound, boundController, "Bind the real controller as this, not a missing argument or wrong minified local");
+const splitEditor = nativeEditor.replace('restoreFocus:focus,', 'restoreCaret(){t&&focus(t)},restoreFocus:focus,focusDraft:focus,');
+const splitSend = patchLongTextSend(fixture.replace(nativeEditor, ''));
+assert.ok(isLongTextEditorChunk(splitEditor));
+assert.ok(!isLongTextEditorChunk(splitSend));
+assert.doesNotMatch(splitSend, /__oc_bind_long_text/);
+const editorOnly = patchLongTextEditor(splitEditor);
+assert.doesNotMatch(editorOnly, /__oc_prepare_long_text/);
+const splitController = vm.runInNewContext(editorOnly.replace(/^import[^\n]+\n/, '') + ';controller()', sandbox);
+splitController.setEditor(editorNode);
+assert.equal(bound, splitController);
 const renderer = readFileSync(new URL("./long-text.mjs", import.meta.url), "utf8");
 assert.doesNotMatch(renderer, /\.innerHTML\s*=|execCommand|\.submit\(|fetch\(/, "No untrusted HTML, direct editor mutation, synthetic sends or extra uploads");
 // The renderer still maintains composer hints, but never looks up or modifies

@@ -395,9 +395,16 @@ if (asarIndex >= 0) {
       assert.equal(readSession(), undefined);
       dashboardRoots.push(tabs[0], composer[0]);
     }
-    if (["2.4.3", "2.4.4", "2.4.5"].includes(version)) assert.equal(dashboardRoots.length, 2, "Install the dashboard and footer");
+    if (["2.4.3", "2.4.4", "2.4.5", "2.5.1"].includes(version)) assert.equal(dashboardRoots.length, 2, "Install the dashboard and footer");
     const modelPickerRoots = Object.keys(assets).filter(name => name.endsWith(".js") && patched.read(assetsPath + name).includes("/*oc-model-picker*/"));
-    if (["2.4.4", "2.4.5"].includes(version)) assert.equal(modelPickerRoots.length, 2, "Patch and link both halves of the split model picker");
+    if (["2.4.4", "2.4.5", "2.5.1"].includes(version)) assert.equal(modelPickerRoots.length, 2, "Patch and link both halves of the split model picker");
+    if (version === "2.5.1") {
+      const sends = modelPickerRoots.filter(name => patched.read(assetsPath + name).includes("__oc_prepare_long_text("));
+      assert.equal(sends.length, 1, "Keep the send hook in the patched model picker chunk");
+      const editor = patched.read(assetsPath + dashboardRoots[1]);
+      assert.match(editor, /__oc_bind_long_text\([\w$]+,this\)/, "Bind long text in the same editor chunk as the usage footer");
+      assert.doesNotMatch(editor, /__oc_prepare_long_text\(/);
+    }
     console.log(execFileSync(process.execPath, ["--experimental-vm-modules", "module-link.check.mjs", target,
       panelName, mainName, routeName, "sidebar-codex.js", "chat-width.js", "voice-input.mjs", "long-text.mjs", ...dashboardRoots, ...modelPickerRoots], { cwd, encoding: "utf8" }));
     const fileContract = /openLocalFile:([\w$]+)=>void ([\w$]+)\.links\.open\(\{href:\1,session:([\w$]+)\.session\}\)/.test(main)

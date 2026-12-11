@@ -42,7 +42,7 @@ import { fileURLToPath } from "node:url";
 import { patchVoiceDesktopMain } from "./voice-patch.mjs";
 import { patchFileActionsRenderer } from "./file-actions-patch.mjs";
 import { patchInboxSidebar } from "./inbox-sidebar-patch.mjs";
-import { patchLongTextComposer } from "./long-text-patch.mjs";
+import { isLongTextEditorChunk, patchLongTextEditor, patchLongTextSend } from "./long-text-patch.mjs";
 import { isModelPickerChunk, patchModelPicker, patchSplitModelPicker } from "./model-picker-patch.mjs";
 import { resolvePanelSymbols, resolvePanelChunkImport } from "./bundle-symbols.mjs";
 import { hasNativeGoals, prepareGoals, supportsGoals } from "./goal-plugin/deploy.mjs";
@@ -715,15 +715,25 @@ ${symbols.TextShimmer ? `  ${symbols.TextShimmer} as TextShimmer,` : ""}
   const patchedChatWidthBuf = Buffer.from(customChatWidthSrc, "utf8");
   const chatWidthFileName = "chat-width.js";
 
-  // Locate the native composer by its prompt contract, not a versioned chunk name.
-  const composerFiles = Object.keys(assetsMap).filter(name => {
-    if (!name.endsWith(".js")) return false;
-    const source = readFileFromAsar(payload, assetsMap[name]).toString("utf8");
-    return source.includes(".data.session.prompt(") && source.includes("sessionDirectory:") && source.includes("images:");
-  });
-  if (composerFiles.length !== 1) throw new Error(`无法唯一定位原生输入模块（匹配 ${composerFiles.length} 处），未写入补丁。`);
-  const composerFileName = composerFiles[0];
-  let composerSource = patchLongTextComposer(readFileFromAsar(payload, assetsMap[composerFileName]).toString("utf8"));
+  const readAsset = name => assetsMap[name] && readFileFromAsar(payload, assetsMap[name]).toString("utf8");
+  const rendererFiles = Object.keys(assetsMap).filter(name => name.endsWith(".js"));
+  const promptFiles = [], editorFiles = [], modelPickerFiles = [];
+  for (const name of rendererFiles) {
+    const source = readAsset(name);
+    if (source.includes(".data.session.prompt(") && source.includes("sessionDirectory:") && source.includes("images:")) promptFiles.push(name);
+    if (isLongTextEditorChunk(source)) editorFiles.push(name);
+    if (name !== mainFileName && isModelPickerChunk(source)) modelPickerFiles.push(name);
+  }
+  if (promptFiles.length !== 1 || editorFiles.length !== 1) {
+    throw new Error(`无法唯一定位原生发送与草稿控制器模块（发送 ${promptFiles.length} 处，草稿 ${editorFiles.length} 处），未写入补丁。`);
+  }
+  const [promptFileName] = promptFiles;
+  const [composerFileName] = editorFiles;
+  // In 2.5.1 the editor imports the prompt module, which also hosts the model picker.
+  // Compose changes to each chunk before writing any archive entries.
+  const rendererEdits = new Map([[promptFileName, patchLongTextSend(readAsset(promptFileName))]]);
+  const readEdited = name => rendererEdits.get(name) ?? readAsset(name);
+  let composerSource = patchLongTextEditor(readEdited(composerFileName));
   if (supportsGoals(targetVersion)) composerSource = patchGoalComposer(composerSource, symbols);
   let contextDashboardFiles = [];
   try {
@@ -742,27 +752,19 @@ ${symbols.TextShimmer ? `  ${symbols.TextShimmer} as TextShimmer,` : ""}
   }
   const patchedMainBuf = Buffer.from(`import "./chat-width.js";\nimport "./voice-input.mjs";\nimport "./long-text.mjs";\nimport "./goal-composer.mjs";\n${fileActionsEnabled ? 'import "./file-actions.mjs";\n' : ''}` + mainSource, "utf8");
   const patchedRouteBuf = Buffer.from(routeSource);
+  rendererEdits.set(composerFileName, composerSource);
   const longTextFiles = [
     [assetsMap, "long-text.mjs", fs.readFileSync(path.join(__dirname, "long-text.mjs"))],
     [assetsMap, "goal-composer.mjs", fs.readFileSync(path.join(__dirname, "goal-composer.mjs"))],
-    [assetsMap, composerFileName, Buffer.from(composerSource)],
   ];
-  const modelPickerFiles = Object.keys(assetsMap).filter(name => name.endsWith('.js') &&
-    !name.startsWith('main-') && isModelPickerChunk(readFileFromAsar(payload, assetsMap[name]).toString('utf8')));
   if (modelPickerFiles.length !== 1) throw new Error('无法唯一定位原生模型选择器，未写入补丁。');
   const modelPickerFile = modelPickerFiles[0];
-  const readAsset = name => assetsMap[name] && readFileFromAsar(payload, assetsMap[name]).toString('utf8');
-  const pickerSource = modelPickerFile === composerFileName ? composerSource : readAsset(modelPickerFile);
-  const splitPicker = patchSplitModelPicker(pickerSource, readAsset);
-  const patchedPicker = Buffer.from(splitPicker?.dialog ?? patchModelPicker(pickerSource));
-  if (modelPickerFile === composerFileName) {
-    longTextFiles[2][2] = patchedPicker;
-  } else {
-    longTextFiles.push([assetsMap, modelPickerFile, patchedPicker]);
-  }
-  if (splitPicker) longTextFiles.push([assetsMap, splitPicker.file, Buffer.from(splitPicker.helper)]);
+  const pickerSource = readEdited(modelPickerFile);
+  const splitPicker = patchSplitModelPicker(pickerSource, readEdited);
+  rendererEdits.set(modelPickerFile, splitPicker?.dialog ?? patchModelPicker(pickerSource));
+  if (splitPicker) rendererEdits.set(splitPicker.file, splitPicker.helper);
   console.log(`[patch] 模型快捷分组保留完整提供商列表: ${modelPickerFile}`);
-  console.log(`[patch] 长文本附件模块: ${composerFileName}`);
+  console.log(`[patch] 长文本附件：发送 ${promptFileName}，草稿 ${composerFileName}`);
 
   const desktopFiles = header?.files?.out?.files?.main?.files;
   const preloadFiles = header?.files?.out?.files?.preload?.files;
@@ -803,6 +805,7 @@ ${symbols.TextShimmer ? `  ${symbols.TextShimmer} as TextShimmer,` : ""}
     ...voiceFiles,
     ...browserMenuFiles,
     ...longTextFiles,
+    ...Array.from(rendererEdits, ([name, source]) => [assetsMap, name, Buffer.from(source)]),
     ...contextDashboardFiles,
   ];
   let currentOffset = payload.length;

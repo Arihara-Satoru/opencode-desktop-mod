@@ -26,16 +26,17 @@ export function prepareLongText(serialized, prompt) {
   const name = nextTextFilename(serialized.files?.map(file => ({ filename: file.name })));
   let displayText = "";
   // Keep structured references valid if mentions are present
-  const remap = (items = []) => items.map(item => {
-    if (!item.mention) return item;
-    const label = item.mention.text ?? prompt.text.slice(item.mention.start, item.mention.end);
+  const remap = mention => {
+    const label = mention.text ?? prompt.text.slice(mention.start, mention.end);
     const start = displayText.length === 0 ? 0 : displayText.length + 1;
     displayText = displayText.length === 0 ? label : `${displayText} ${label}`;
-    return { ...item, mention: { ...item.mention, start, end: start + label.length, text: label } };
-  });
-  const files = remap(serialized.files);
-  const agents = remap(serialized.agents);
-  const skills = remap(serialized.skills);
+    return { ...mention, start, end: start + label.length, text: label };
+  };
+  const refs = (items = []) => items.map(item => item.mention ? { ...item, mention: remap(item.mention) } : item);
+  const files = refs(serialized.files);
+  const agents = refs(serialized.agents);
+  const skills = refs(serialized.skills);
+  const attachments = remapAttachmentMentions(serialized.attachments, remap);
   const trailingText = serialized.text.slice(prompt.text.length).trim();
   const text = [displayText, trailingText].filter(Boolean).join("\n");
   return {
@@ -45,7 +46,13 @@ export function prepareLongText(serialized, prompt) {
     files: [...files, { uri: textDataUri(prompt.text), mime: "text/plain", name }],
     agents,
     skills,
+    ...(attachments !== serialized.attachments ? { attachments } : {}),
   };
+}
+
+function remapAttachmentMentions(attachments, remap) {
+  if (!attachments?.some(item => item.mentions?.length)) return attachments;
+  return attachments.map(item => item.mentions?.length ? { ...item, mentions: item.mentions.map(remap) } : item);
 }
 
 function nextTextFilename(parts = []) {
@@ -132,14 +139,17 @@ function compactTextCards(serialized, prompt) {
   const leading = value.length - value.trimStart().length;
   const displayText = value.trim();
   const mapIndex = index => index - ranges.reduce((sum, range) => sum + Math.max(0, Math.min(index, range.end) - range.start), 0) - leading;
+  const remapMention = mention => ({ ...mention, start: mapIndex(mention.start), end: mapIndex(mention.end) });
   const remap = (items = []) => items.map(item => {
     if (files.has(item)) { const { mention, ...file } = item; return file; }
     if (!item.mention) return item;
-    return { ...item, mention: { ...item.mention, start: mapIndex(item.mention.start), end: mapIndex(item.mention.end) } };
+    return { ...item, mention: remapMention(item.mention) };
   });
   const trailing = serialized.text.slice(sourceText.length).trim();
+  const attachments = remapAttachmentMentions(serialized.attachments, remapMention);
   return { ...serialized, text: [displayText, trailing].filter(Boolean).join("\n"), displayText,
-    files: remap(serialized.files), agents: remap(serialized.agents), skills: remap(serialized.skills) };
+    files: remap(serialized.files), agents: remap(serialized.agents), skills: remap(serialized.skills),
+    ...(attachments !== serialized.attachments ? { attachments } : {}) };
 }
 
 const composerBindings = new WeakMap();
