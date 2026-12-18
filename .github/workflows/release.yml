@@ -36,7 +36,7 @@ jobs:
           git archive --format=zip --prefix="$name/" --output="$zip" HEAD -- `
             ':(top,glob)*.mjs' ':(top,exclude,glob)*.check.mjs' `
             ':(top,glob)*.js' ':(top,glob)*.cjs' ':(top,glob)*.sh' ':(top,glob)*.cmd' `
-            LICENSE README.md package.json docs `
+            build-rune.ps1 rune LICENSE README.md package.json docs `
             goal-plugin/deploy.mjs goal-plugin/install.mjs goal-plugin/dist `
             goal-plugin/LICENSE goal-plugin/LICENSES goal-plugin/NOTICE goal-plugin/README.md
           if ($LASTEXITCODE -ne 0) { throw 'Could not create release ZIP.' }

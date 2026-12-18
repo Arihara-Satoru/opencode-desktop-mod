@@ -1,0 +1,2706 @@
+diff --git a/packages/desktop/apps/desktop/src/kernel.rs b/packages/desktop/apps/desktop/src/kernel.rs
+index f1b7924..ddb9959 100644
+--- a/packages/desktop/apps/desktop/src/kernel.rs
++++ b/packages/desktop/apps/desktop/src/kernel.rs
+@@ -393,6 +393,11 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
+     use crate::tick::stage;
+ 
+     b.register_slot(&crate::tab_hints::TAB_HINTS);
++    b.register_slot(&crate::view::session::mod_controls::WIDTH);
++    b.register_slot(&crate::view::session::mod_timeline::PREVIEW);
++    b.register_slot(&crate::view::session::mod_timeline::ACTIVE_ANCHOR);
++    b.register_slot(&crate::view::session::mod_timeline::HYDRATING);
++    b.register_slot(&crate::view::session::dashboard::DASH);
+     b.register_slot(&crate::tabs::pins::PINS);
+     b.register_slot(&crate::session_viewed::VIEWING);
+     b.register_slot(&crate::view::sidebar::rows::SIDEBAR_TOP_ANCHORS);
+@@ -569,6 +574,7 @@ fn register_core_systems(b: &mut KernelBuilder<App>) {
+     b.schedule(stage::DERIVE_TIMELINE, "copied.poll", crate::copied::poll);
+     b.schedule(stage::DERIVE_TIMELINE, "diagram.poll", crate::diagram::poll);
+     b.schedule(stage::DERIVE_TIMELINE, "timeline.images", |s, now, tx| session_view::images::poll(s, now, tx));
++    b.schedule(stage::DERIVE_TIMELINE, "mod_timeline.anchor", |s, _, tx| crate::view::session::mod_timeline::poll(s, tx));
+     // An equation finished rendering: this window's rows that drew it build again.
+     b.schedule(stage::DERIVE_TIMELINE, "timeline.math", |s, _, _| { let c = session_view::poll_math(s); if c { crate::files::markdown::note_math_changed(); } c });
+     b.schedule(stage::DERIVE_TIMELINE, "chip_preview.poll", |s, now, tx| session_view::session_chips::preview::poll(s, now, tx));
+diff --git a/packages/desktop/apps/desktop/src/session/inbox/send.rs b/packages/desktop/apps/desktop/src/session/inbox/send.rs
+index 3d35e70..d0305d3 100644
+--- a/packages/desktop/apps/desktop/src/session/inbox/send.rs
++++ b/packages/desktop/apps/desktop/src/session/inbox/send.rs
+@@ -262,7 +262,7 @@ impl App {
+             );
+             return;
+         }
+-        let wire = self.mention_wire();
++        let mut wire = self.mention_wire();
+         if wire.text.is_empty() && !self.composer_ext.attach.any() && !self.kernel.slots.get(&crate::quote::QUOTE).any() {
+             return;
+         }
+@@ -329,6 +329,24 @@ impl App {
+         if clear_draft {
+             self.flush_pending_draft();
+         }
++        let long_text = (command.is_none()
++            && clear_draft
++            && wire.text == wire.display
++            && wire.marks.is_empty()
++            && crate::shell::commands::type_to_compose::is_long_text(&wire.text))
++            .then(|| opencode_kit::model::Attachment {
++                name: crate::shell::commands::type_to_compose::long_text_filename(self),
++                mime: "text/plain".into(),
++                bytes: std::sync::Arc::from(wire.text.as_bytes()),
++                media: None,
++            });
++        if long_text.is_some() {
++            wire.text.clear();
++            wire.display.clear();
++        }
++        let long_text_input = long_text.as_ref().map(|file| {
++            opencode_kit::prompt::FileInput::inline(&file.name, &file.mime, file.bytes.clone())
++        });
+         // Commands take no path attachments or quotes; they wait in the composer for the next prompt.
+         let mut refs = if command.is_none() { std::mem::take(&mut self.composer_ext.attach.paths) } else { Vec::new() };
+         for r in &mut refs {
+@@ -385,6 +403,7 @@ impl App {
+                     &self.composer_ext.attach.files,
+                     &wire.attachment_mentions,
+                 ))
++                .chain(long_text_input)
+                 .collect(),
+             agents: wire.agents,
+             skills: wire.skills,
+@@ -422,6 +441,9 @@ impl App {
+             if !queue {
+                 self.note_pick(&local, &prompt);
+             }
++            if let Some(file) = &long_text {
++                self.composer_ext.attach.files.push(file.clone());
++            }
+             self.echo_mentions(&local);
+             opencode_kit::mention::set_user_path_attachments(&local, prompt.attachments.clone());
+             opencode_kit::model::set_user_secrets(&local, attached_secrets);
+@@ -442,6 +464,9 @@ impl App {
+                 && prompt.comments.is_empty() && prompt.secrets.is_empty()
+                 && prompt.agents.is_empty() && prompt.skills.is_empty() && wire.display == text;
+             let admitted = self.admit_with(&id, prompt, if queue { Delivery::Queue } else { Delivery::Steer }, queue_first);
++            if !admitted && long_text.is_some() {
++                self.composer_ext.attach.files.pop();
++            }
+             if admitted {
+                 crate::session::composer::secrets::clear_attached_for(self, &secret_scope);
+                 if clear_draft {
+@@ -572,7 +597,9 @@ impl App {
+         // A prompt sent while a stop settles runs next, so its Working shows.
+         self.stops.forget(&id);
+         crate::rewind::take_back::forget(self, &id);
+-        opencode_kit::model::set_user_files(&local, std::mem::take(&mut self.composer_ext.attach.files));
++        let mut files = std::mem::take(&mut self.composer_ext.attach.files);
++        files.extend(long_text);
++        opencode_kit::model::set_user_files(&local, files);
+         opencode_kit::mention::set_user_path_attachments(&local, refs);
+         opencode_kit::model::set_user_secrets(&local, attached_secrets);
+         crate::session::composer::secrets::clear_attached_for(self, &secret_scope);
+diff --git a/packages/desktop/apps/desktop/src/session/pages/mod.rs b/packages/desktop/apps/desktop/src/session/pages/mod.rs
+index e11fad5..84297e6 100644
+--- a/packages/desktop/apps/desktop/src/session/pages/mod.rs
++++ b/packages/desktop/apps/desktop/src/session/pages/mod.rs
+@@ -250,6 +250,9 @@ impl State {
+         self.near_top.borrow().is_active_for(id)
+             && matches!(self.histories.get(self.server(), id), Some(History::Loading { slow: true, .. }))
+     }
++    pub(crate) fn timeline_history_pending(&self, id: &str) -> bool {
++        matches!(self.histories.get(self.server(), id), Some(History::Expanding { .. } | History::Filling { .. } | History::Loading { .. }))
++    }
+     /// Whether a page before `id`'s oldest loaded message is still to read.
+     pub(crate) fn more_above(&self, id: &str) -> bool {
+         self.histories.get(self.server(), id).and_then(History::cursor).is_some()
+@@ -615,6 +618,17 @@ fn is_timed_history(h: Option<&History>) -> bool {
+ }
+ 
+ impl crate::App {
++    // The ruler indexes cold chunks directly. Fetch the next server page without thawing them.
++    pub(crate) fn advance_timeline_history(&mut self, id: &str, first: bool, tx: &mut rune::Tx) -> bool {
++        if self.pages.pool.is_none() { return false; }
++        if self.pages.timeline_history_pending(id) { return true; }
++        let history = self.pages.histories.get(self.pages.server(), id);
++        if matches!(history, Some(History::Idle { .. })) || (first && matches!(history, Some(History::Failed { .. }))) {
++            self.step_history(id, HistoryEvent::NearTop { now: Instant::now() }, tx);
++        }
++        self.pages.timeline_history_pending(id)
++    }
++
+     pub(crate) fn show_page(&mut self, page: &Page, tx: &mut rune::Tx) { self.show_page_with(page, None, false, tx); }
+ 
+     fn show_page_with(&mut self, page: &Page, owned: Option<OwnedMessages>, from_cache: bool, tx: &mut rune::Tx) {
+diff --git a/packages/desktop/apps/desktop/src/shell/commands/type_to_compose.rs b/packages/desktop/apps/desktop/src/shell/commands/type_to_compose.rs
+index f7f776d..1efdc1e 100644
+--- a/packages/desktop/apps/desktop/src/shell/commands/type_to_compose.rs
++++ b/packages/desktop/apps/desktop/src/shell/commands/type_to_compose.rs
+@@ -221,10 +221,48 @@ fn paste(s: &mut App, content: &ClipboardContent, draft: Option<String>, require
+     }
+ 
+     if let Some(fb) = fallback {
++        if !fb.own_pills && paste_long_text(s, &fb.text, tx) {
++            return;
++        }
+         fb.apply(s, tx);
+     }
+ }
+ 
++pub(crate) fn is_long_text(text: &str) -> bool {
++    let lines = text.as_bytes().iter().enumerate().filter(|&(index, byte)| {
++        *byte == b'\n' || (*byte == b'\r' && text.as_bytes().get(index + 1) != Some(&b'\n'))
++    });
++    !text.trim().is_empty() && (text.encode_utf16().take(8000).count() == 8000 || lines.take(119).count() == 119)
++}
++
++pub(crate) fn long_text_filename(s: &App) -> String {
++    let a = &s.composer_ext.attach;
++    attachments::next_pasted_name("text", "txt", |name| {
++        a.files.iter().any(|f| f.name == name)
++            || a.paths.iter().any(|p| p.name == name)
++            || a.uploads.list().iter().any(|u| u.name == name)
++    })
++}
++
++pub(crate) fn paste_long_text(s: &mut App, text: &str, tx: &mut Tx) -> bool {
++    if !crate::dropzone::accepts_attachments(s) || !is_long_text(text) {
++        return false;
++    }
++    let name = long_text_filename(s);
++    if !s.composer_paste_attachment(opencode_kit::model::Attachment {
++        name,
++        mime: "text/plain".into(),
++        bytes: std::sync::Arc::from(text.as_bytes()),
++        media: None,
++    }) {
++        return false;
++    }
++    s.arm_composer_draft_persist(tx);
++    tx.animated();
++    tx.follow_edge();
++    true
++}
++
+ #[cfg(not(target_arch = "wasm32"))]
+ fn clipboard_media(formats: &[String]) -> Option<(String, &'static str, &'static str)> {
+     attachments::clipboard_image_format(formats).or_else(|| attachments::audio::clipboard_format(formats))
+diff --git a/packages/desktop/apps/desktop/src/shell/input/keys.rs b/packages/desktop/apps/desktop/src/shell/input/keys.rs
+index 4f1624c..af1c177 100644
+--- a/packages/desktop/apps/desktop/src/shell/input/keys.rs
++++ b/packages/desktop/apps/desktop/src/shell/input/keys.rs
+@@ -14,6 +14,7 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+ }
+ 
+ fn on_key_inner(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
++    if ev.key == Key::Escape && crate::view::session::dashboard::dismiss(s, tx) { return true; }
+     // A key chord in progress, or one this key starts, takes the key before anything else
+     // (`createAppKeymap` reads keys on the document, in the capture phase).
+     if crate::key_sequence::window_key(s, ev, tx) {
+@@ -22,6 +23,17 @@ fn on_key_inner(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+     crate::tab_hints::key_down(s, ev, tx);
+     // A key before the after-frame turn still finds the dormant built-ins' shortcuts.
+     crate::plugin_host::doze_owed(s);
++    if ev.mods.alt && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.shift
++        && (tx.key_base() == Some('q') || matches!(&ev.key, Key::Text(key) if key.eq_ignore_ascii_case("q")))
++        && s.active_session_id().is_some()
++        && let Some(selection) = tx.text_selection().filter(|selection| !selection.text().trim().is_empty())
++    {
++        let quote = selection.text().to_owned();
++        if crate::plugin_host::run_slash(s, "btw.quote", &quote, tx) {
++            tx.clear_text_selection();
++            return true;
++        }
++    }
+     crate::status_toast::hotkey(s, ev, tx);
+     // A key from inside the side region (something there has the keyboard) wakes its tab's label.
+     if s.kernel.slots.get(&crate::panels::SIDE).focus.is_quiet() && tx.focused().is_some() && !s.composer.focused {
+diff --git a/packages/desktop/apps/desktop/src/shell/navigation/customize.rs b/packages/desktop/apps/desktop/src/shell/navigation/customize.rs
+index 905af9d..28ba42e 100644
+--- a/packages/desktop/apps/desktop/src/shell/navigation/customize.rs
++++ b/packages/desktop/apps/desktop/src/shell/navigation/customize.rs
+@@ -81,7 +81,7 @@ fn handle_pick(s: &mut App, picked: &str, _tx: &mut Tx) {
+     let Some(rest) = picked.strip_prefix("navv:") else { return };
+     match rest {
+         "toggle:groupStatus" => s.change_settings(|x| {
+-            x.new_navigation.group_by = if x.new_navigation.group_by == GroupBy::Status { GroupBy::None } else { GroupBy::Status };
++            x.new_navigation.group_by = if x.new_navigation.group_by == GroupBy::Status { GroupBy::Project } else { GroupBy::Status };
+         }),
+         "toggle:project" => s.change_settings(|x| x.new_navigation.show_project = !x.new_navigation.show_project),
+         "toggle:server" => s.change_settings(|x| x.new_navigation.show_server = !x.new_navigation.show_server),
+diff --git a/packages/desktop/apps/desktop/src/shell/navigation/list.rs b/packages/desktop/apps/desktop/src/shell/navigation/list.rs
+index d5f5a7b..7c01a5f 100644
+--- a/packages/desktop/apps/desktop/src/shell/navigation/list.rs
++++ b/packages/desktop/apps/desktop/src/shell/navigation/list.rs
+@@ -158,17 +158,19 @@ struct FocusStop {
+     vkey: String,
+     elem_key: String,
+     is_row: bool,
++    shortcut: bool,
+ }
+ 
+ fn focus_stops(view: &ListView, running_at_bottom: bool) -> Vec<FocusStop> {
+     let mut out = Vec::with_capacity(view.order.len() + view.sections.len() * 2);
++    let mut seen = rustc_hash::FxHashSet::default();
+     for sec in view.sections.iter().filter(|sec| !(running_at_bottom && sec.kind == SectionKind::Working)) {
+-        push_section_stops(&mut out, sec, false);
++        push_section_stops(&mut out, &mut seen, sec, false);
+     }
+     if running_at_bottom
+         && let Some(sec) = view.sections.iter().find(|s| s.kind == SectionKind::Working)
+     {
+-        push_section_stops(&mut out, sec, true);
++        push_section_stops(&mut out, &mut seen, sec, true);
+     }
+     out
+ }
+@@ -176,24 +178,30 @@ fn focus_stops(view: &ListView, running_at_bottom: bool) -> Vec<FocusStop> {
+ /// Appends `sec`'s stops: its heading and rows (each followed by its "more" toggles, deepest
+ /// first). Shelf stops scroll to their own element, list stops to
+ /// their virtual row.
+-fn push_section_stops(out: &mut Vec<FocusStop>, sec: &Section, shelf: bool) {
++fn push_section_stops<'a>(out: &mut Vec<FocusStop>, seen: &mut rustc_hash::FxHashSet<&'a str>, sec: &'a Section, shelf: bool) {
+     let scroll_key = if shelf { SHELF_SCROLL_KEY } else { SCROLL_KEY };
+-    let mut push = |vkey: &dyn Fn() -> String, elem_key: String, is_row: bool| {
++    let mut push = |vkey: &dyn Fn() -> String, elem_key: String, is_row: bool, shortcut: bool| {
+         let vkey = if shelf { elem_key.clone() } else { vkey() };
+-        out.push(FocusStop { scroll_key, vkey, elem_key, is_row });
++        out.push(FocusStop { scroll_key, vkey, elem_key, is_row, shortcut });
+     };
+     if sec.heading.is_some() && sec.collapsible {
+-        push(&|| sec.vhdr_key.clone(), format!("nav-sec-hdr-{}", sec.id), false);
++        let directory = matches!(&sec.heading, Some(SectionHeading::Directory { directory, .. }) if !directory.is_empty());
++        let prefix = if directory { "nav-directory-toggle-" } else { "nav-sec-hdr-" };
++        push(&|| sec.vhdr_key.clone(), format!("{prefix}{}", sec.id), false, false);
++        if directory {
++            push(&|| sec.vhdr_key.clone(), format!("nav-directory-new-{}", sec.id), false, false);
++        }
+     }
+     for r in &sec.rows {
+-        push(&|| r.vkey(&sec.id), r.element_key(), true);
++        let shortcut = !seen.insert(r.uid());
++        push(&|| r.vkey(&sec.id), r.element_key(), true, shortcut);
+         if let Row::Session(sr) = r
+             && !sr.more.is_empty()
+         {
+             let mut mores = sr.more.clone();
+             mores.sort_unstable_by(|a, b| b.depth.cmp(&a.depth));
+             for m in mores {
+-                push(&|| r.vkey(&sec.id), m.element_key(), false);
++                push(&|| r.vkey(&sec.id), m.element_key(), false, shortcut);
+             }
+         }
+     }
+@@ -214,8 +222,8 @@ fn handle_panes_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+         return false;
+     }
+     let target_idx = match ev.key {
+-        Key::Home => stops.iter().position(|st| st.is_row),
+-        Key::End => stops.iter().rposition(|st| st.is_row),
++        Key::Home => stops.iter().position(|st| st.is_row && !st.shortcut),
++        Key::End => stops.iter().rposition(|st| st.is_row && !st.shortcut),
+         Key::Up | Key::Down => {
+             let pending = match &*super::state(s).deferred_focus.borrow() {
+                 DeferredFocus::Row(k) => Some(k.clone()),
+@@ -226,16 +234,21 @@ fn handle_panes_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+             let parent = cur.and_then(|k| k.strip_prefix("nav-sub-toggle-")).map(|uid| format!("nav-row-{uid}"));
+             let cur = parent.as_deref().or(cur);
+             if cur == Some("nav-sessions-panes") {
+-                Some(if ev.key == Key::Down { 0 } else { stops.len() - 1 })
++                if ev.key == Key::Down { stops.iter().position(|st| !st.shortcut) }
++                else { stops.iter().rposition(|st| !st.shortcut) }
+             } else {
+                 let Some(pos) = stops.iter().position(|st| Some(st.elem_key.as_str()) == cur) else {
+                     return false;
+                 };
+-                let next = if ev.key == Key::Up { pos.saturating_sub(1) } else { (pos + 1).min(stops.len() - 1) };
+-                if next == pos && pending.is_none() {
++                let next = if ev.key == Key::Up {
++                    stops[..pos].iter().rposition(|st| !st.shortcut)
++                } else {
++                    stops.iter().enumerate().skip(pos + 1).find(|(_, st)| !st.shortcut).map(|(i, _)| i)
++                };
++                if next.is_none() && pending.is_none() {
+                     return true;
+                 }
+-                Some(next)
++                next.or(Some(pos))
+             }
+         }
+         _ => None,
+diff --git a/packages/desktop/apps/desktop/src/shell/navigation/list/section.rs b/packages/desktop/apps/desktop/src/shell/navigation/list/section.rs
+index 0e37bf6..fc9cdda 100644
+--- a/packages/desktop/apps/desktop/src/shell/navigation/list/section.rs
++++ b/packages/desktop/apps/desktop/src/shell/navigation/list/section.rs
+@@ -21,7 +21,7 @@ fn section_title(heading: &SectionHeading) -> String {
+         SectionHeading::Status(StatusBucket::Idle) => t!("rune.navigation.section.idle").to_owned(),
+         SectionHeading::Date(date) => date_title(*date).to_owned(),
+         SectionHeading::Project { name, .. } if name.is_empty() => t!("navigation.section.noProject").to_owned(),
+-        SectionHeading::Project { name, .. } | SectionHeading::Server { name } => name.clone(),
++        SectionHeading::Project { name, .. } | SectionHeading::Server { name } | SectionHeading::Directory { name, .. } => name.clone(),
+         SectionHeading::Group(g) => g.name.clone(),
+         SectionHeading::Running => t!("navigation.section.running").to_owned(),
+         SectionHeading::Archived => t!("navigation.section.archived").to_owned(),
+@@ -79,8 +79,8 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section) -> El {
+         SectionHeading::Project { server: Some(srv), project_id: Some(_), .. } => srv.clone(),
+         _ => crate::servers::runtime::active(s).clone(),
+     });
+-    let hidden_draft = sec.collapsed
+-        && sec.hidden_sessions.iter().any(|(srv, id)| crate::view::sidebar::pins::session_has_draft(s, srv, id, false));
++    let hidden_draft = sec.hidden_draft_count > 0 || (sec.collapsed
++        && sec.hidden_sessions.iter().any(|(srv, id)| crate::view::sidebar::pins::session_has_draft(s, srv, id, false)));
+     let hdr_ver = {
+         use std::hash::{DefaultHasher, Hash, Hasher};
+         let mut h = DefaultHasher::new();
+@@ -93,7 +93,7 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section) -> El {
+             opencode_ui::scroller::device_scale().to_bits(),
+             icons_ver,
+             (sec.id.as_str(), sec.collapsible, sec.collapsed, sec.running, sec.hidden_mark.map(|m| m as u8), hidden_draft),
+-            (sec.hidden_sessions.len(), sec.rows.len()),
++            (sec.hidden_sessions.len(), sec.hidden_draft_count, sec.rows.len()),
+             (proj_key, projectless),
+             menu_server.as_ref().map(ServerKey::as_str),
+         )
+@@ -113,6 +113,7 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section) -> El {
+             SectionHeading::Running => 5u8.hash(&mut h),
+             SectionHeading::Archived => 6u8.hash(&mut h),
+             SectionHeading::Date(d) => (7u8, d.id()).hash(&mut h),
++            SectionHeading::Directory { server, directory, name } => (8u8, server.as_str(), directory, name).hash(&mut h),
+         }
+         sec.unread.len().hash(&mut h);
+         for (srv, id) in sec.unread.iter() {
+@@ -137,6 +138,9 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section) -> El {
+             SectionHeading::Project { project_id: None, .. } if projectless => {
+                 Some(el().key("no-project-icon").size(16.0, 16.0).center().child(icon(&ic::FOLDER, 14.0).color(p.icon_muted)))
+             }
++            SectionHeading::Directory { .. } => {
++                Some(el().key("directory-icon").size(16.0, 16.0).center().child(icon(&ic::FOLDER, 14.0).color(p.icon_muted)))
++            }
+             SectionHeading::Server { .. } => Some(el().key("server-icon").size(16.0, 16.0).center().child(icon(&ic::SERVER, 12.0).color(p.icon_muted))),
+             _ => None,
+         };
+@@ -156,7 +160,7 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section) -> El {
+         let collapsed_count = (sec.collapsible && sec.collapsed).then(|| {
+             el().key("count").w(24.0).center().child(
+                 // Classic group counts render in text-faint with normal weight (GroupHeader count).
+-                text((sec.hidden_sessions.len() + sec.rows.len()).to_string()).font(crate::view::UI).color(p.faint),
++                text((sec.hidden_sessions.len() + sec.hidden_draft_count + sec.rows.len()).to_string()).font(crate::view::UI).color(p.faint),
+             )
+         });
+         let title_el = if has_leading { title_el.ml(4.0) } else { title_el };
+@@ -289,7 +293,30 @@ pub(super) fn render_section_header(s: &App, p: &Pal, sec: &Section) -> El {
+                 });
+             });
+         }
+-        hdr
++        if let SectionHeading::Directory { server, directory, .. } = heading
++            && !directory.is_empty()
++        {
++            let hdr = hdr.key(format!("nav-directory-toggle-{}", sec.id)).help(directory.clone()).w(0.0).grow(1.0);
++            let (server, directory) = (server.clone(), directory.clone());
++            let title = t!("command.session.new");
++            let button = el().key(format!("nav-directory-new-{}", sec.id))
++                .role("button").label(title).help(title).focusable(true).focus_inset(p)
++                .size(24.0, 24.0).radius(4.0).center().hover(p.hover)
++                .child(icon(&ic::PLUS, 14.0).color(p.icon_muted))
++                .on_press(move |s: &mut App, tx: &mut Tx| {
++                    crate::servers::runtime::switch(s, &server);
++                    *s.opening = None;
++                    *s.default_dir = directory.clone();
++                    s.open_draft_tab();
++                    s.set_draft_dir(directory.clone());
++                    if let crate::Route::Draft(id) = &*s.route {
++                        super::reveal_draft(s, id, tx);
++                    }
++                });
++            row().w_full().gap(2.0).center_y().child(hdr).child(button)
++        } else {
++            hdr
++        }
+     })
+ }
+ 
+diff --git a/packages/desktop/apps/desktop/src/shell/navigation/mod.rs b/packages/desktop/apps/desktop/src/shell/navigation/mod.rs
+index 17b6462..2269887 100644
+--- a/packages/desktop/apps/desktop/src/shell/navigation/mod.rs
++++ b/packages/desktop/apps/desktop/src/shell/navigation/mod.rs
+@@ -221,7 +221,7 @@ fn nav_draft_bytes(d: &model::NavDraft) -> usize {
+         .len()
+         .saturating_add(d.uid.len())
+         .saturating_add(d.id.len())
+-        .saturating_add(d.project_id.as_deref().map_or(0, str::len))
++        .saturating_add(d.directory.len())
+         .saturating_add(d.preview.len())
+ }
+ 
+@@ -256,6 +256,7 @@ fn section_rc_bytes(sec: &Rc<model::Section>, seen_bytes: &mut HashSet<usize>) -
+                 .map_or(0, String::capacity)
+                 .saturating_add(name.capacity())
+                 .saturating_add(shelf.as_ref().map_or(0, |l| source::rc_str_bytes(&l.first_uid, seen_bytes))),
++            model::SectionHeading::Directory { directory, name, .. } => directory.capacity().saturating_add(name.capacity()),
+             model::SectionHeading::Server { name } => name.capacity(),
+             model::SectionHeading::Group(g) => g.id.capacity().saturating_add(g.name.capacity()),
+             model::SectionHeading::Status(_)
+@@ -373,6 +374,7 @@ fn focus_in_panes(tx: &rune::Tx) -> bool {
+             || f.starts_with("nav-row-")
+             || f.starts_with("nav-draft-")
+             || f.starts_with("nav-sec-hdr-")
++            || f.starts_with("nav-directory-")
+             || f.starts_with("nav-sub-more-")
+             || f.starts_with("nav-sub-toggle-")
+     })
+@@ -741,4 +743,4 @@ pub fn cached_view(s: &App) -> (Rc<view_model::ViewInput>, Rc<view_model::ListVi
+         list: Rc::clone(&list),
+     });
+     (input, list)
+-}
+\ No newline at end of file
++}
+diff --git a/packages/desktop/apps/desktop/src/shell/navigation/model.rs b/packages/desktop/apps/desktop/src/shell/navigation/model.rs
+index e66132a..297cb8a 100644
+--- a/packages/desktop/apps/desktop/src/shell/navigation/model.rs
++++ b/packages/desktop/apps/desktop/src/shell/navigation/model.rs
+@@ -180,7 +180,7 @@ pub struct NavDraft {
+     pub uid: Box<str>,
+     pub id: Box<str>,
+     pub server: ServerKey,
+-    pub project_id: Option<Box<str>>,
++    pub directory: Box<str>,
+     pub preview: Box<str>,
+     pub updated: i64,
+ }
+@@ -290,6 +290,7 @@ impl DateSection {
+ pub enum SectionHeading {
+     Status(StatusBucket),
+     Date(DateSection),
++    Directory { server: ServerKey, directory: String, name: String },
+     Project { server: Option<ServerKey>, project_id: Option<String>, name: String, shelf: Option<RunningLink> },
+     Server { name: String },
+     Group(NavGroup),
+@@ -374,6 +375,7 @@ pub struct SessionRow {
+     pub depth: usize,
+     pub subagents: Option<SubagentView>,
+     pub pinned: bool,
++    pub running_shortcut: bool,
+     pub selected: bool,
+     pub archived: bool,
+     pub hidden_until_reply: bool,
+@@ -385,6 +387,11 @@ impl SessionRow {
+         &self.session.uid
+     }
+ 
++    pub fn element_key(&self) -> String {
++        let prefix = if self.running_shortcut { "nav-row-running-" } else { "nav-row-" };
++        format!("{prefix}{}", self.uid())
++    }
++
+     /// Scoped virtual row key preserving TopAnchor scroll position across section moves (`opencode-rune#3825`).
+     pub fn vkey(&self, sec_id: &str) -> String {
+         format!("nav-vrow-{sec_id}\0{}", self.uid())
+@@ -451,7 +458,7 @@ impl Row {
+     pub fn element_key(&self) -> String {
+         match self {
+             Self::Draft(d) => format!("nav-draft-{}", d.draft.id),
+-            Self::Session(s) => format!("nav-row-{}", s.uid()),
++            Self::Session(s) => s.element_key(),
+         }
+     }
+ }
+@@ -481,6 +488,7 @@ pub struct Section {
+     /// Whether its header folds it: every headed section but Group by Date's Today.
+     pub collapsible: bool,
+     pub collapsed: bool,
++    pub hidden_draft_count: usize,
+     pub rows: Vec<Row>,
+     pub hidden_mark: Option<HiddenMark>,
+     /// All sessions hidden while this section is collapsed (any status: Idle/Unread/Failed/Working/Approval/Question).
+@@ -523,4 +531,4 @@ pub(super) fn emit_section_line_vkey(sections: &[Rc<Section>], line: NavLine, em
+             section.rows[row as usize].emit_vkey(&section.id, emit);
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/packages/desktop/apps/desktop/src/shell/navigation/row.rs b/packages/desktop/apps/desktop/src/shell/navigation/row.rs
+index 339bed8..faa5024 100644
+--- a/packages/desktop/apps/desktop/src/shell/navigation/row.rs
++++ b/packages/desktop/apps/desktop/src/shell/navigation/row.rs
+@@ -105,7 +105,11 @@ pub(super) fn render_row(
+     // mounts under a new key: it flies from where it was drawn on the list's growth spring
+     // rather than fading out and in. A row new to the list slides down into its slot as the
+     // slot grows open. Reduce Motion turns both into Rune's short fade in place.
+-    el.matched(["nav-fly-", r.uid()].concat())
++    let flight = match r {
++        Row::Session(sr) if sr.running_shortcut => "nav-running-fly-",
++        _ => "nav-fly-",
++    };
++    el.matched([flight, r.uid()].concat())
+         .matched_crop()
+         .matched_motion(GrowthSpec::default().spring)
+         .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+@@ -357,14 +361,14 @@ fn render_session_row(
+     }).flatten();
+     // Read `PIN_DRAG` outside the row's `rune::memo` so the sidebar region subscribes to it; the
+     // row's drag offset and lifted flag join `row_ver` so only rows whose place changes rebuild.
+-    let draggable = sr.pinned && sr.depth == 0 && !sr.archived;
++    let draggable = sr.pinned && sr.depth == 0 && !sr.archived && !sr.running_shortcut;
+     let (drag_offset, drag_lifted) = if draggable {
+         let drag = s.kernel.slots.get(&super::pin_drag::PIN_DRAG);
+         (drag.offset(sr.uid()), drag.lifted(sr.uid()))
+     } else {
+         (0.0, false)
+     };
+-    let row_key = format!("nav-row-{}", sr.uid());
++    let row_key = sr.element_key();
+     let heard = s.session_browser_heard(&info.server, &info.id);
+     let row_ver = {
+         use std::hash::{Hash, Hasher};
+diff --git a/packages/desktop/apps/desktop/src/shell/navigation/source.rs b/packages/desktop/apps/desktop/src/shell/navigation/source.rs
+index 6570278..9a20aed 100644
+--- a/packages/desktop/apps/desktop/src/shell/navigation/source.rs
++++ b/packages/desktop/apps/desktop/src/shell/navigation/source.rs
+@@ -720,7 +720,7 @@ pub fn collect_input(s: &App) -> ViewInput {
+                 uid: t.uid().into_boxed_str(),
+                 id: Box::from(t.id.as_str()),
+                 server: t.server.clone(),
+-                project_id: None,
++                directory: t.directory.clone().into_boxed_str(),
+                 preview: preview.into_boxed_str(),
+                 updated: s.now_minute_ms(),
+             })
+diff --git a/packages/desktop/apps/desktop/src/shell/navigation/view_model.rs b/packages/desktop/apps/desktop/src/shell/navigation/view_model.rs
+index e7892c1..21e5dff 100644
+--- a/packages/desktop/apps/desktop/src/shell/navigation/view_model.rs
++++ b/packages/desktop/apps/desktop/src/shell/navigation/view_model.rs
+@@ -4,6 +4,7 @@
+ pub(crate) mod dates;
+ mod family;
+ mod sections;
++mod directories;
+ 
+ use std::cmp::Ordering;
+ use std::rc::Rc;
+@@ -46,11 +47,12 @@ struct Spec {
+     kind: SectionKind,
+     heading: Option<SectionHeading>,
+     entries: SpecEntries,
++    drafts: Vec<DraftRow>,
+ }
+ 
+ impl Spec {
+     fn sessions(id: impl Into<String>, kind: SectionKind, heading: Option<SectionHeading>, entries: Vec<SessionEntry>) -> Self {
+-        Self { id: id.into(), kind, heading, entries: SpecEntries::Sessions(entries) }
++        Self { id: id.into(), kind, heading, entries: SpecEntries::Sessions(entries), drafts: Vec::new() }
+     }
+ }
+ 
+@@ -276,7 +278,6 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
+         .iter()
+         .filter_map(|k| by_key.get(k.as_str()).copied().filter(|&idx| zones[idx] == Some(Zone::Pinned)))
+         .collect();
+-    let pinned_entries = flatten.flatten_roots(pinned_roots);
+     let archived_entries = build_entries(archived_list, &cmp_recent);
+ 
+     let mut drafts_sorted: Vec<&NavDraft> = input.drafts.iter().collect();
+@@ -291,19 +292,17 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
+         })
+         .collect();
+ 
+-    let mut body_sessions: Vec<usize> = Vec::with_capacity(placed.len());
+-    let mut shelf_list: Vec<usize> = Vec::new();
+-    for &idx in &placed {
+-        if settings.running_at_bottom && status_of(idx, &input.sessions[idx]) == Status::Working {
+-            shelf_list.push(idx);
+-        } else {
+-            body_sessions.push(idx);
+-        }
+-    }
++    let by_directory = settings.group_by == GroupBy::Project;
++    let (top_drafts, directory_drafts) = if by_directory { (Vec::new(), draft_rows) } else { (draft_rows, Vec::new()) };
++    let shelf_list = placed.iter().chain(&pinned_roots).copied()
++        .filter(|&idx| settings.running_at_bottom && status_of(idx, &input.sessions[idx]) == Status::Working)
++        .collect();
++    let body_sessions = placed;
+     let shelf_entries = build_entries(shelf_list, &cmp_started);
++    let pinned_entries = flatten.flatten_roots(pinned_roots);
+ 
+     let mut specs = vec![
+-        Spec { id: "drafts".into(), kind: SectionKind::Drafts, heading: None, entries: SpecEntries::Drafts(draft_rows) },
++        Spec { id: "drafts".into(), kind: SectionKind::Drafts, heading: None, entries: SpecEntries::Drafts(top_drafts), drafts: Vec::new() },
+         Spec::sessions("pinned", SectionKind::Pinned, None, pinned_entries),
+     ];
+ 
+@@ -324,6 +323,7 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
+     };
+ 
+     match settings.group_by.effective(input.servers.len()) {
++        _ if by_directory => specs.extend(directories::group(input, ungrouped_sessions, directory_drafts, |rows| build_entries(rows, &cmp_recent))),
+         GroupBy::None => specs.push(Spec::sessions("main", SectionKind::Main, None, build_entries(ungrouped_sessions, &cmp_recent))),
+         GroupBy::Status => {
+             // Needs you: waiting on an approval or answer, failed, or finished and unread.
+@@ -435,7 +435,7 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
+     specs.push(Spec::sessions("archived", SectionKind::Archived, Some(SectionHeading::Archived), archived_entries));
+     specs.push(Spec::sessions("working", SectionKind::Working, Some(SectionHeading::Running), shelf_entries));
+ 
+-    let make_session_row = |entry: SessionEntry| -> Row {
++    let make_session_row = |entry: SessionEntry, running_shortcut: bool| -> Row {
+         let idx = entry.idx;
+         let s = &input.sessions[idx];
+         Row::Session(SessionRow {
+@@ -444,6 +444,7 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
+             depth: entry.depth,
+             subagents: entry.subagents,
+             pinned: pin_set.contains(&*s.key),
++            running_shortcut,
+             selected: selected_key == Some(s.key.as_ref()),
+             archived: zones[idx] == Some(Zone::Archived),
+             hidden_until_reply: !eff_archived(idx, s) && super::hide::is_hidden_until_reply(s, s.hidden_at),
+@@ -454,11 +455,12 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
+     let sections: Vec<Rc<Section>> = specs
+         .into_iter()
+         .filter_map(|item| {
+-            let empty = item.entries.is_empty();
++            let empty = item.entries.is_empty() && item.drafts.is_empty();
+             if empty && !matches!(item.heading, Some(SectionHeading::Group(_) | SectionHeading::Project { shelf: Some(_), .. })) {
+                 return None;
+             }
+-            let mut sec = finish(item, input, &requests, &status_of, &make_session_row);
++            let shortcut = item.kind == SectionKind::Working;
++            let mut sec = finish(item, input, &requests, &status_of, &|entry| make_session_row(entry, shortcut));
+             // An ordinary, even collapsed, section wins over the shortcut.
+             if !empty && let Some(SectionHeading::Project { shelf, .. }) = &mut sec.heading {
+                 *shelf = None;
+@@ -468,9 +470,12 @@ pub fn project(input: &ViewInput, settings: &NavigationSettings) -> ListView {
+         .collect();
+     let total_rows: usize = sections.iter().map(|sec| sec.rows.len()).sum();
+     let mut order = Vec::with_capacity(total_rows);
++    let mut seen = FxHashSet::default();
+     for sec in &sections {
+         for r in &sec.rows {
+-            order.push(r.uid().to_owned());
++            if seen.insert(r.uid()) {
++                order.push(r.uid().to_owned());
++            }
+         }
+     }
+     let empty = base_count == 0 && input.drafts.is_empty();
+@@ -551,6 +556,9 @@ pub(super) fn try_patch_selection(
+             pinned_idx: prev_list.pinned_idx,
+         });
+     }
++    if prev_list.sections.iter().any(|sec| sec.kind == SectionKind::Working) {
++        return None;
++    }
+     let locate_safe = |key: &str| -> Option<(usize, usize)> {
+         for (si, sec) in prev_list.sections.iter().enumerate() {
+             for (ri, r) in sec.rows.iter().enumerate() {
+diff --git a/packages/desktop/apps/desktop/src/shell/navigation/view_model/directories.rs b/packages/desktop/apps/desktop/src/shell/navigation/view_model/directories.rs
+new file mode 100644
+index 0000000..410fec1
+--- /dev/null
++++ b/packages/desktop/apps/desktop/src/shell/navigation/view_model/directories.rs
+@@ -0,0 +1,63 @@
++use opencode_kit::servers::ServerKey;
++use opencode_servers::home::same_directory_key;
++use rustc_hash::FxHashMap;
++
++use super::{DraftRow, SectionHeading, SectionKind, SessionEntry, Spec, ViewInput};
++
++#[derive(Default)]
++struct Bucket {
++    directory: String,
++    sessions: Vec<usize>,
++    drafts: Vec<DraftRow>,
++}
++
++fn basename(directory: &str) -> &str {
++    let name = directory.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
++    if name.is_empty() { directory } else { name }
++}
++
++pub(super) fn group(
++    input: &ViewInput,
++    sessions: Vec<usize>,
++    drafts: Vec<DraftRow>,
++    build_entries: impl Fn(Vec<usize>) -> Vec<SessionEntry>,
++) -> Vec<Spec> {
++    let mut groups: FxHashMap<(ServerKey, String), Bucket> = FxHashMap::default();
++    for idx in sessions {
++        let session = &input.sessions[idx];
++        groups.entry((session.server.clone(), same_directory_key(&session.directory)))
++            .or_insert_with(|| Bucket { directory: session.directory.to_string(), ..Bucket::default() })
++            .sessions.push(idx);
++    }
++    for draft in drafts {
++        groups.entry((draft.draft.server.clone(), same_directory_key(&draft.draft.directory)))
++            .or_insert_with(|| Bucket { directory: draft.draft.directory.to_string(), ..Bucket::default() })
++            .drafts.push(draft);
++    }
++
++    let mut name_counts = FxHashMap::default();
++    for ((server, _), bucket) in &groups {
++        *name_counts.entry((server.clone(), basename(&bucket.directory).to_lowercase())).or_insert(0) += 1;
++    }
++    let mut groups: Vec<_> = groups.into_iter().map(|((server, key), bucket)| {
++        let rank = input.servers.iter().position(|entry| entry.key == server).unwrap_or(input.servers.len());
++        let name = basename(&bucket.directory);
++        let name = if name_counts[&(server.clone(), name.to_lowercase())] > 1 { bucket.directory.as_str() } else { name };
++        let name = if input.servers.len() > 1 {
++            let server_name = input.servers.get(rank).map_or(server.as_str(), |entry| entry.name.as_str());
++            format!("{name} · {server_name}")
++        } else {
++            name.to_owned()
++        };
++        (rank, format!("directory:{server}\0{key}"), server, name, bucket)
++    }).collect();
++    groups.sort_unstable_by(|a, b| {
++        a.0.cmp(&b.0).then_with(|| rune::text::compare_names(&a.3, &b.3)).then_with(|| a.1.cmp(&b.1))
++    });
++    groups.into_iter().map(|(_, id, server, name, bucket)| {
++        let heading = SectionHeading::Directory { server, directory: bucket.directory, name };
++        let mut spec = Spec::sessions(id, SectionKind::Group, Some(heading), build_entries(bucket.sessions));
++        spec.drafts = bucket.drafts;
++        spec
++    }).collect()
++}
+diff --git a/packages/desktop/apps/desktop/src/shell/navigation/view_model/sections.rs b/packages/desktop/apps/desktop/src/shell/navigation/view_model/sections.rs
+index 4211f6d..9a7be96 100644
+--- a/packages/desktop/apps/desktop/src/shell/navigation/view_model/sections.rs
++++ b/packages/desktop/apps/desktop/src/shell/navigation/view_model/sections.rs
+@@ -20,10 +20,11 @@ pub(super) fn finish(
+ ) -> Section {
+     // Today can't collapse: at midnight its sessions would slide into a collapsed Yesterday.
+     let collapsible = item.heading.is_some() && !matches!(item.heading, Some(SectionHeading::Date(DateSection::Today)));
+-    let collapsed = collapsible && input.collapsed.contains(&item.id);
++    let starts_collapsed = matches!(item.heading, Some(SectionHeading::Archived));
++    let collapsed = collapsible && (starts_collapsed ^ input.collapsed.contains(&item.id));
+     let selected_key = input.selected.as_deref();
+     let vhdr_key = format!("nav-vhdr-{}", item.id);
+-    let (rows, hidden_mark, hidden_sessions, unread, read, running) = match item.entries {
++    let (mut rows, hidden_mark, hidden_sessions, unread, read, running) = match item.entries {
+         SpecEntries::Drafts(drafts) => {
+             let rows = drafts.into_iter().filter(|d| !collapsed || d.selected).map(Row::Draft).collect();
+             let empty_keys: Rc<[(ServerKey, SharedStr)]> = Rc::from([]);
+@@ -71,5 +72,7 @@ pub(super) fn finish(
+             (rows, hidden_mark, Rc::from(hidden_sessions), Rc::from(unread), Rc::from(read), running)
+         }
+     };
+-    Section { id: item.id, vhdr_key, kind: item.kind, heading: item.heading, collapsible, collapsed, rows, hidden_mark, hidden_sessions, unread, read, running }
++    let hidden_draft_count = item.drafts.iter().filter(|d| collapsed && !d.selected).count();
++    rows.splice(0..0, item.drafts.into_iter().filter(|d| !collapsed || d.selected).map(Row::Draft));
++    Section { id: item.id, vhdr_key, kind: item.kind, heading: item.heading, collapsible, collapsed, hidden_draft_count, rows, hidden_mark, hidden_sessions, unread, read, running }
+ }
+diff --git a/packages/desktop/apps/desktop/src/shell/view/composer.rs b/packages/desktop/apps/desktop/src/shell/view/composer.rs
+index 4a67e5c..f0bd405 100644
+--- a/packages/desktop/apps/desktop/src/shell/view/composer.rs
++++ b/packages/desktop/apps/desktop/src/shell/view/composer.rs
+@@ -266,6 +266,9 @@ impl ComposerHost for App {
+     fn composer_paste_rejected(&mut self, title: &str, description: &str) {
+         crate::status_toast::fail(self, title, description);
+     }
++    fn composer_paste_text_attachment(&mut self, text: &str, tx: &mut Tx) -> bool {
++        crate::type_to_compose::paste_long_text(self, text, tx)
++    }
+     fn composer_paste_attachment(&mut self, a: Attachment) -> bool {
+         if !crate::dropzone::accepts_attachments(self) {
+             return false;
+diff --git a/packages/desktop/apps/desktop/src/shell/view/composer/dock.rs b/packages/desktop/apps/desktop/src/shell/view/composer/dock.rs
+index 292bf61..4844981 100644
+--- a/packages/desktop/apps/desktop/src/shell/view/composer/dock.rs
++++ b/packages/desktop/apps/desktop/src/shell/view/composer/dock.rs
+@@ -235,6 +235,7 @@ pub(in crate::shell::view) fn composer_chrome_stamp_hash(s: &App) -> u64 {
+     let has_pills = e.pills().next().is_some();
+     let has_newline = e.text.contains('\n');
+     let mut h = DefaultHasher::new();
++    super::super::session::dashboard::stamp(s).hash(&mut h);
+     (id, empty, blank, composing, focused, has_pills, has_newline).hash(&mut h);
+     h.finish()
+ }
+@@ -623,4 +624,4 @@ pub(in crate::shell::view) fn composer_retained(s: &App, p: &Pal, region: &Retai
+ #[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
+ pub(crate) fn composer_in(s: &App, p: &Pal, scope: &str) -> El {
+     session_view::composer::composer_in(s, p, scope)
+-}
+\ No newline at end of file
++}
+diff --git a/packages/desktop/apps/desktop/src/shell/view/composer/toolbar.rs b/packages/desktop/apps/desktop/src/shell/view/composer/toolbar.rs
+index 3f59513..e4a83df 100644
+--- a/packages/desktop/apps/desktop/src/shell/view/composer/toolbar.rs
++++ b/packages/desktop/apps/desktop/src/shell/view/composer/toolbar.rs
+@@ -245,7 +245,7 @@ pub(super) fn trailing(s: &App, p: &Pal, scope: &str) -> Vec<El> {
+         (session_view::style::hover_none(), session_view::style::touch_controls()),
+         (s.narrow(), s.layout.narrow.sm()),
+         crate::keymap::overrides::version(),
+-        crate::speech::listening(s),
++        (crate::speech::listening(s), super::super::session::dashboard::stamp(s)),
+         (
+             &meta.selected.model,
+             &meta.selected.agent,
+@@ -355,17 +355,40 @@ fn trailing_inner(s: &App, p: &Pal, scope: &str, meta: &ToolbarModelMeta) -> Vec
+     let mic = crate::dictation::toolbar(s, p);
+     let dictating = crate::dictation::is_active(s);
+     let mut out = Vec::new();
++    if !shell && !dictating {
++        out.extend(super::super::session::dashboard::toolbar(s, p, scope));
++    }
+     // Shell mode keeps Exit 12 pt before Send (`me-3`: 10 pt + 2 pt toolbar gap), unless a
+     // dictation also runs beside it (`editor.tsx:491-528`).
+     if shell {
+         out.push(crate::add_menu::exit_shell_button(p, s.layout.narrow.sm()).mr(12.0));
+     }
+     if let Some(m) = mic {
+-        let show_mic = dictating || (!shell && fold_for_mic(s, scope, dictating, meta).mic);
++        let show_mic = dictating || (s.plugins.is_disabled("mod-voice") && !shell && fold_for_mic(s, scope, dictating, meta).mic);
+         if show_mic {
+             out.push(m.mr(MIC_GAP));
+         }
+     }
++    #[cfg(not(target_arch = "wasm32"))]
++    if !shell && !dictating && !s.plugins.is_disabled("mod-voice") && fold_for_mic(s, scope, dictating, meta).mic {
++        use opencode_ui::focus::FocusExt;
++        out.push(el().key("mod-voice").size(28.0, 28.0).center().radius(6.0).hover(p.hover)
++            .role("button").label("语音输入").help("点击录音，再次点击转写 · 右键设置")
++            .focusable(true).focus_inset(p)
++            .child(rune::icon(&rune::Icon { name: "mod-mic", view: 16.0, body: r#"<rect x="6" y="1.5" width="4" height="9" rx="2" stroke="currentColor"/><path d="M3.5 7.5V8a4.5 4.5 0 0 0 9 0v-.5M8 12.5v2" stroke="currentColor"/>"# }, 16.0).color(p.faint))
++            .on_press(|s: &mut App, tx: &mut Tx| {
++                let ns = opencode_storage::plugin_namespace("mod-voice");
++                let local = crate::plugin_host::stores::text("mod-voice", &ns, "settings")
++                    .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
++                    .is_some_and(|v| v["provider"] == "hex");
++                if local {
++                    crate::dictation::toggle(s, tx);
++                } else {
++                    crate::plugin_host::run_command(s, "mod-voice.toggle", tx);
++                }
++            })
++            .on_secondary_press(|s: &mut App, _, tx: &mut Tx| { crate::plugin_host::run_command(s, "mod-voice.settings", tx); }));
++    }
+     out
+ }
+ 
+@@ -440,4 +463,4 @@ fn folds(
+ 
+ fn agent_icon(s: &App, p: &Pal, name: &str) -> El {
+     session_view::pickers::view::agent_icon(s, p, name)
+-}
+\ No newline at end of file
++}
+diff --git a/packages/desktop/apps/desktop/src/shell/view/header/plugins.rs b/packages/desktop/apps/desktop/src/shell/view/header/plugins.rs
+index 25c07ea..8f67757 100644
+--- a/packages/desktop/apps/desktop/src/shell/view/header/plugins.rs
++++ b/packages/desktop/apps/desktop/src/shell/view/header/plugins.rs
+@@ -24,7 +24,7 @@ use crate::view::INSTANT;
+ 
+ use super::scoped;
+ use context::context_button;
+-pub(crate) use context::{ContextSnapshot, context_snapshot};
++pub(crate) use context::{ContextSnapshot, context_snapshot, toggle_context_panel};
+ 
+ /// Slot order of the bundled `context` usage ring trigger in `session.header`.
+ const CONTEXT_ORDER: i64 = 10;
+diff --git a/packages/desktop/apps/desktop/src/shell/view/header/plugins/context.rs b/packages/desktop/apps/desktop/src/shell/view/header/plugins/context.rs
+index 9631e1d..4ecdec4 100644
+--- a/packages/desktop/apps/desktop/src/shell/view/header/plugins/context.rs
++++ b/packages/desktop/apps/desktop/src/shell/view/header/plugins/context.rs
+@@ -266,7 +266,7 @@ pub(super) fn context_button(
+ 
+ /// Toggles the `context:main` side panel (waking and validating `context` before opening so a
+ /// failed or deferred wake never opens an empty tab, and resolving `panel_root` for subagents).
+-fn toggle_context_panel(app: &mut App, tx: &mut Tx) {
++pub(crate) fn toggle_context_panel(app: &mut App, tx: &mut Tx) {
+     let Some(session) = app.active_session_id().map(str::to_owned) else { return };
+     let root = app.panel_root(&session).to_owned();
+     let key = "context:main";
+diff --git a/packages/desktop/apps/desktop/src/shell/view/mod.rs b/packages/desktop/apps/desktop/src/shell/view/mod.rs
+index 19bee62..b9cdbfa 100644
+--- a/packages/desktop/apps/desktop/src/shell/view/mod.rs
++++ b/packages/desktop/apps/desktop/src/shell/view/mod.rs
+@@ -36,7 +36,7 @@ mod regions;
+ #[cfg(all(not(target_arch = "wasm32"), feature = "stories"))]
+ mod rhythm_stories;
+ mod safe_area;
+-mod session;
++pub(crate) mod session;
+ mod settings_window;
+ pub(crate) mod server_unavailable;
+ pub(crate) mod sidebar;
+diff --git a/packages/desktop/apps/desktop/src/shell/view/session.rs b/packages/desktop/apps/desktop/src/shell/view/session.rs
+index 4fa0b83..e06aca8 100644
+--- a/packages/desktop/apps/desktop/src/shell/view/session.rs
++++ b/packages/desktop/apps/desktop/src/shell/view/session.rs
+@@ -1,4 +1,7 @@
+ pub(crate) mod host;
++pub(crate) mod mod_controls;
++pub(crate) mod mod_timeline;
++pub(crate) mod dashboard;
+ pub(crate) mod pose;
+ pub(crate) mod stamps;
+ 
+@@ -388,7 +391,11 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, w
+         .min_h(0.0)
+         .w_full()
+         .children(header_overlay)
+-        .child(transcript_wrap.child(content));
++        .child(transcript_wrap.child(content))
++        .children((!hover_none && !opening_inert && !loading && !location_missing)
++            .then(|| mod_controls::width_rails(p, content_w, with_header)))
++        .children(displayed.filter(|_| !hover_none && !opening_inert && !loading && !location_missing)
++            .and_then(|shown| mod_timeline::rail(s, p, shown, with_header, palette_key)));
+     // In the narrow layout the wide sticky header (which hosts `find-bar`) is hidden, so mount
+     // the Find bar as a full-width strip directly above the timeline (#2792).
+     let narrow_find = (s.narrow() && !with_header)
+@@ -415,7 +422,8 @@ pub(super) fn session_body(s: &App, p: &Pal, id: &str, page_key: &'static str, w
+         })
+         .children(narrow_find)
+         .child(timeline_stack)
+-        .child(composer_dock_with(s, p, composer_hash));
++        .child(composer_dock_with(s, p, composer_hash))
++        .children(dashboard::overlay(s, p, id));
+     if *s.diag.debug {
+         col()
+             .key("session-debug-wrap")
+diff --git a/packages/desktop/apps/desktop/src/shell/view/session/dashboard.rs b/packages/desktop/apps/desktop/src/shell/view/session/dashboard.rs
+new file mode 100644
+index 0000000..a278e2d
+--- /dev/null
++++ b/packages/desktop/apps/desktop/src/shell/view/session/dashboard.rs
+@@ -0,0 +1,191 @@
++use opencode_kernel::Slot;
++use opencode_ui::palette::Elevate;
++use opencode_kit::model::Message;
++use opencode_ui::focus::FocusExt;
++use rune::{Align, El, Side, Tx, col, el, row, spacer, text};
++use crate::{App, palette::Pal};
++use crate::plugin_host::services::session::{UsageLookup, usage_lookup_for};
++
++#[derive(Default)]
++pub(crate) struct Dashboard { open: Option<String>, mode: usize, details: bool }
++pub(crate) static DASH: Slot<Dashboard> = Slot::new();
++const NAMES: [&str; 4] = ["会话解码", "端到端速率", "最新解码", "解码峰值"];
++
++#[derive(Default)]
++struct Stats {
++    turns: usize, steps: usize, total: u64, read: u64, prompt: u64,
++    output: u64, decode: i64, elapsed: i64, first: Vec<i64>, trend: Vec<[f64; 4]>,
++}
++
++impl Stats {
++    fn push(&mut self, m: &Message) {
++        if matches!(m, Message::User { .. }) { self.turns += 1; }
++        let Message::Assistant(a) = m else { return };
++        self.steps += 1;
++        let Some(t) = a.tokens() else { return };
++        self.total += t.context();
++        self.read += t.cache_read;
++        self.prompt += t.input + t.cache_read + t.cache_write;
++        let (Some(first), Some(end)) = (a.first_token.get(), a.streamed.get().or(a.completed.get())) else { return };
++        let n = t.output + t.reasoning;
++        if a.error().is_some() || a.created <= 0 || first < a.created || end - first < 100 || n == 0 { return; }
++        self.first.push(first - a.created);
++        self.output += n;
++        self.decode += end - first;
++        self.elapsed += end.max(a.completed.get().unwrap_or(end)) - a.created;
++        let latest = n as f64 * 1000.0 / (end - first) as f64;
++        let peak = self.trend.last().map_or(latest, |v| v[3].max(latest));
++        self.trend.push([self.output as f64 * 1000.0 / self.decode as f64,
++            self.output as f64 * 1000.0 / self.elapsed as f64, latest, peak]);
++    }
++    fn rate(&self, i: usize) -> String {
++        self.trend.last().map_or_else(|| "—".into(), |r| format!("{:.1} tok/s", r[i]))
++    }
++    fn cache(&self) -> String {
++        if self.prompt == 0 { return "—".into(); }
++        format!("{:.1}%", self.read as f64 * 100.0 / self.prompt as f64)
++    }
++}
++
++fn stats(s: &App, id: &str) -> Option<Stats> {
++    let t = s.transcripts.get(id)?;
++    let n = t.visible_len(s.session(id)?.revert());
++    let mut data = Stats::default();
++    for m in &t.messages[..n] { data.push(m); }
++    Some(data)
++}
++
++pub(crate) fn stamp(s: &App) -> (u64, Option<(String, usize, u64, u64)>) {
++    let key = s.active_session_id().and_then(|id| {
++        let t = s.transcripts.get(id)?;
++        let info = s.session(id)?;
++        let last = match usage_lookup_for(s, info, Some(t)) {
++            UsageLookup::Measured(_, tokens) => tokens.context(), _ => 0,
++        };
++        Some((id.to_owned(), t.visible_len(info.revert()), t.structural_rev(), last))
++    });
++    (s.kernel.slots.version(&DASH), key)
++}
++
++pub(crate) fn dismiss(s: &mut App, tx: &mut Tx) -> bool {
++    if s.kernel.slots.untracked(&DASH).open.is_none() { return false; }
++    s.kernel.slots.get_mut(&DASH).open = None;
++    tx.instant();
++    true
++}
++
++fn compact(n: u64) -> String {
++    if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) }
++    else if n >= 1000 { format!("{:.1}k", n as f64 / 1e3) } else { n.to_string() }
++}
++
++fn button(p: &Pal, key: &str, label: String) -> El {
++    row().key(key.to_owned()).role("button").label(label.clone()).focusable(true).focus_inset(p)
++        .center_y().px(5.0).h(26.0).radius(5.0).hover(p.hover)
++        .child(text(label).font(opencode_ui::style::UI_SMALL).color(p.text))
++}
++
++pub(crate) fn toolbar(s: &App, p: &Pal, scope: &str) -> Option<El> {
++    let id = s.active_session_id()?;
++    let data = stats(s, id)?;
++    let dash = s.kernel.slots.get(&DASH);
++    let open = |details: bool| move |s: &mut App, tx: &mut Tx| {
++        let id = s.active_session_id().map(str::to_owned);
++        let d = s.kernel.slots.get_mut(&DASH);
++        d.open = id;
++        d.details = details;
++        tx.instant();
++    };
++    let mut bar = row().key("mod-session-usage").center_y()
++        .child(button(p, "mod-usage-rate", format!("∿ {}", data.rate(dash.mode))).help("生成速度").on_press(open(false)));
++    let wide = rune::memo::layout_with(&super::super::header::scoped(scope, "composer"), |r| r[2] >= 680.0).unwrap_or(false);
++    if wide {
++        let context = match usage_lookup_for(s, s.session(id)?, s.transcripts.get(id)) {
++            UsageLookup::Measured(step, tokens) => step.model.as_ref().and_then(|m| {
++                s.composer_ext.pickers.catalog_untracked().limits.get(&format!("{}:{}", m.provider, m.id)).copied()
++            }).filter(|l| *l > 0).map(|l| format!("{:.0}%", tokens.context() as f64 * 100.0 / l as f64)),
++            _ => None,
++        };
++        bar = bar.child(button(p, "mod-usage-dashboard", format!("{} tok · {}", compact(data.total), data.cache()))
++            .help("已加载用量 · 缓存命中率").on_press(open(true)))
++            .child(button(p, "mod-usage-context", format!("{} · {}轮", context.as_deref().unwrap_or("—"), data.turns))
++                .help("上下文占用 · 已加载轮数").on_press(super::super::header::plugins::toggle_context_panel));
++    }
++    Some(bar)
++}
++
++fn graph(data: &Stats, mode: usize, p: &Pal) -> El {
++    let samples = &data.trend[data.trend.len().saturating_sub(24)..];
++    let mut shape = rune::Shape::new().view_box(340.0, 38.0);
++    if !samples.is_empty() {
++        let peak = samples.iter().map(|r| r[mode]).fold(1.0, f64::max);
++        let mut points: Vec<_> = samples.iter().enumerate().map(|(i, r)|
++            [i as f32 * 340.0 / (samples.len().max(2) - 1) as f32, 37.0 - (r[mode] / peak * 34.0) as f32]).collect();
++        if points.len() == 1 { points.push([340.0, points[0][1]]); }
++        let mut area = points.clone();
++        area.extend([[340.0, 38.0], [0.0, 38.0]]);
++        shape = shape.fill(area, p.info.alpha(0.13)).stroke(points, 1.5, p.info);
++    }
++    el().key("mod-usage-chart").w_full().h(38.0).shape(shape)
++}
++
++pub(crate) fn overlay(s: &App, p: &Pal, id: &str) -> Vec<El> {
++    let d = s.kernel.slots.get(&DASH);
++    if d.open.as_deref() != Some(id) { return vec![]; }
++    let Some(mut data) = stats(s, id) else { return vec![] };
++    let line = |name: &str, value: String| row().w_full().center_y()
++        .child(text(name.to_owned()).font(opencode_ui::style::UI_SMALL).color(p.faint)).child(spacer()).child(text(value).font(opencode_ui::style::UI_SMALL).color(p.text));
++    let title = if d.details { "会话仪表盘" } else { "生成速度" };
++    let switch = if d.details { "生成速度" } else { "仪表盘 ↗" };
++    let mut card = col().key("mod-usage-card").role("dialog").label(title)
++        .anchored("mod-usage-rate", Side::Top, Align::End, 8.0).w(368.0).padding(14.0).gap(7.0)
++        .fill(p.bg_base).radius(12.0).elevate(p.floating).paint_order(31)
++        .on_press(|_: &mut App| {})
++        .child(row().w_full().center_y().child(text(title).font(rune::TextStyle::new(14.0, 600.0)).color(p.text)).child(spacer())
++            .child(button(p, "mod-usage-switch", switch.into()).on_press(|s: &mut App, tx: &mut Tx| {
++                let d = s.kernel.slots.get_mut(&DASH); d.details = !d.details; tx.instant();
++            }))
++            .child(button(p, "mod-usage-close", "×".into()).on_press(|s: &mut App, tx: &mut Tx| { dismiss(s, tx); })))
++        .child(el().w_full().h(1.0).fill(p.border));
++    if d.details {
++        card = card.child(line("累计 Token", data.total.to_string()))
++            .child(line("输入（含缓存）", data.prompt.to_string()))
++            .child(line("输出（含推理）", (data.total - data.prompt).to_string()))
++            .child(line("缓存读取", data.read.to_string())).child(line("缓存命中率", data.cache()))
++            .child(line("会话费用", format!("${:.4}", s.session_cost_untracked(id))))
++            .child(row().child(button(p, "mod-usage-more", "上下文明细 ↗".into()).on_press(|s: &mut App, tx: &mut Tx| {
++                dismiss(s, tx); super::super::header::plugins::toggle_context_panel(s, tx);
++            })).child(button(p, "mod-usage-quota", "Go / Console 额度 ↗".into()).on_press(|s: &mut App, tx: &mut Tx| {
++                dismiss(s, tx); crate::plugin_host::run_command(s, "usage.view", tx);
++            })));
++    } else {
++        card = card.child(row().w_full().center_y().child(text(data.rate(d.mode)).font(rune::TextStyle::new(24.0, 640.0)).color(p.text))
++            .child(spacer()).child(text(format!("{} · 估算", NAMES[d.mode])).font(opencode_ui::style::UI_SMALL).color(p.faint)))
++            .child(graph(&data, d.mode, p));
++        for start in [0, 2] {
++            let mut pair = row().w_full().gap(6.0);
++            for mode in start..start + 2 {
++                let ink = if mode == d.mode { p.info } else { p.text };
++                pair = pair.child(col().key(format!("mod-rate-{mode}")).w(167.0).padding(7.0).radius(7.0)
++                    .fill(if mode == d.mode { p.info.alpha(0.12) } else { p.layer2 }).hover(p.hover)
++                    .role("button").label(NAMES[mode]).focusable(true).focus_inset(p)
++                    .child(text(NAMES[mode]).font(opencode_ui::style::UI_SMALL).color(ink)).child(text(data.rate(mode)).font(rune::TextStyle::new(14.0, 600.0)).color(ink))
++                    .on_press(move |s: &mut App, tx: &mut Tx| { s.kernel.slots.get_mut(&DASH).mode = mode; tx.instant(); }));
++            }
++            card = card.child(pair);
++        }
++        let n = data.first.len();
++        let latency = if let Some(&last) = data.first.last() {
++            data.first.sort_unstable();
++            let p50 = (data.first[(n - 1)/2] + data.first[n/2]) as f64 / 2000.0;
++            format!("{p50:.1} s / {:.1} s", last as f64 / 1000.0)
++        } else { "—".into() };
++        card = card.child(line("首 Token（P50 / 最新）", latency))
++            .child(line("解码 / 端到端耗时", format!("{:.1} s / {:.1} s", data.decode as f64 / 1000.0, data.elapsed as f64 / 1000.0)))
++            .child(line("样本输出（含推理）", format!("{} tok", data.output)));
++    }
++    card = card.child(line("已加载样本", format!("{} 轮 · {} 步 · {} 次采样", data.turns, data.steps, data.first.len())))
++        .child(text("仅统计已加载消息；速率按有效计时步骤计算。").font(rune::TextStyle::new(11.0, 440.0)).color(p.faint));
++    vec![el().key("mod-usage-dismiss").absolute(0.0, 0.0).w_full().h_full().paint_order(30)
++        .on_press(|s: &mut App, tx: &mut Tx| { dismiss(s, tx); }), card]
++}
+diff --git a/packages/desktop/apps/desktop/src/shell/view/session/host.rs b/packages/desktop/apps/desktop/src/shell/view/session/host.rs
+index b00742e..924c603 100644
+--- a/packages/desktop/apps/desktop/src/shell/view/session/host.rs
++++ b/packages/desktop/apps/desktop/src/shell/view/session/host.rs
+@@ -225,7 +225,7 @@ impl session_view::TimelineHost for App {
+         state::composer_rim_card(self)
+     }
+     fn content_width(&self) -> f32 {
+-        narrow::content_width(self).unwrap_or_else(|| self.settings.timeline_width.width().content())
++        narrow::content_width(self).unwrap_or_else(|| super::mod_controls::content_width(self))
+     }
+     fn timeline_frame(&self) -> Option<&'static str> {
+         Some("session")
+diff --git a/packages/desktop/apps/desktop/src/shell/view/session/mod_controls.rs b/packages/desktop/apps/desktop/src/shell/view/session/mod_controls.rs
+new file mode 100644
+index 0000000..3381ab2
+--- /dev/null
++++ b/packages/desktop/apps/desktop/src/shell/view/session/mod_controls.rs
+@@ -0,0 +1,77 @@
++use opencode_kernel::Slot;
++
++use opencode_ui::focus::FocusExt;
++use rune::{Cursor, Drag, El, Phase, Side, Tx, col, el, row};
++
++use crate::{App, palette::Pal};
++#[derive(Clone, Copy, Default)]
++pub(crate) enum Width {
++    #[default]
++    Standard,
++    Wide,
++    Fill,
++    Custom(f32),
++}
++
++pub(crate) static WIDTH: Slot<Width> = Slot::new();
++pub(super) fn content_width(s: &App) -> f32 {
++    match *s.kernel.slots.get(&WIDTH) {
++        Width::Standard => s.settings.timeline_width.width().content(),
++        Width::Wide => opencode_ui::style::Width::Wide.content(),
++        Width::Fill => 8192.0,
++        Width::Custom(width) => width,
++    }
++}
++
++fn cycle(s: &mut App, tx: &mut Tx) {
++    let width = s.kernel.slots.get_mut(&WIDTH);
++    *width = match *width {
++        Width::Standard | Width::Custom(_) => Width::Wide,
++        Width::Wide => Width::Fill,
++        Width::Fill => Width::Standard,
++    };
++    tx.instant();
++}
++
++const RAIL: f32 = 16.0;
++const GUTTER: f32 = 29.0;
++const OUTSET: f32 = 2.0;
++const MIN_WIDTH: f32 = 360.0;
++const MAX_WIDTH: f32 = 3840.0;
++
++fn rail(p: &Pal, left: bool) -> El {
++    let (key, label, side, direction) = if left {
++        ("mod-chat-width-left", "左侧正文宽度：拖拽调整，双击切换预设", Side::Left, -1.0)
++    } else {
++        ("mod-chat-width-right", "右侧正文宽度：拖拽调整，双击切换预设", Side::Right, 1.0)
++    };
++    col().key(key).role("button").label(label).help(label).help_side(side)
++        .focusable(true).focus_inset(p).w(RAIL).h_full().center().radius(5.0)
++        .preserve_focus_on_press(true).hover_group()
++        .cursor(Cursor::ResizeColumn)
++        .child(el().w(2.0).h_full().max_h(560.0).radius(1.0).fill(p.faint.alpha(0.55))
++            .group_opacity(0.0, 1.0).inert().a11y_hidden())
++        .on_press(|s: &mut App, tx: &mut Tx| { if tx.by_keys() { cycle(s, tx); } })
++        .on_drag(move |s: &mut App, drag: &mut Drag, tx: &mut Tx| match drag.phase {
++            Phase::Down => {
++                let bounds = s.kernel.slots.untracked(&crate::message_nav::MESSAGE_NAV).view.get();
++                let width = content_width(s);
++                drag.data = bounds.map_or(width, |[_, _, w, _]| width.min((w - 2.0 * (GUTTER + RAIL + OUTSET)).max(MIN_WIDTH)));
++            }
++            Phase::Move => {
++                let width = (drag.data + direction * 2.0 * drag.dx).clamp(MIN_WIDTH, MAX_WIDTH);
++                *s.kernel.slots.get_mut(&WIDTH) = Width::Custom(width);
++                tx.instant();
++            }
++            Phase::Up if drag.clicks == 2 && !drag.cancelled() && drag.dx.abs() < 4.0 => cycle(s, tx),
++            Phase::Up => {}
++        })
++}
++
++pub(super) fn width_rails(p: &Pal, width: f32, header: bool) -> El {
++    let top = if header { session_view::style::HEADER_H + 8.0 } else { 8.0 };
++    row().key("mod-chat-width-lane").pin(Some(GUTTER), Some(top), Some(GUTTER), Some(12.0))
++        .justify_center().paint_order(2)
++        .child(row().w_full().h_full().max_w(width + 2.0 * (RAIL + OUTSET)).justify_between()
++            .child(rail(p, true)).child(rail(p, false)))
++}
+diff --git a/packages/desktop/apps/desktop/src/shell/view/session/mod_timeline.rs b/packages/desktop/apps/desktop/src/shell/view/session/mod_timeline.rs
+new file mode 100644
+index 0000000..9da9646
+--- /dev/null
++++ b/packages/desktop/apps/desktop/src/shell/view/session/mod_timeline.rs
+@@ -0,0 +1,254 @@
++use std::time::Duration;
++
++use opencode_kernel::Slot;
++use opencode_kit::model::{self, Message, Part, Transcript};
++use opencode_ui::focus::FocusExt;
++use opencode_ui::palette::Elevate;
++use opencode_ui::style::UI_SMALL;
++use rune::{Align, Cursor, El, Side, TextStyle, Tx, col, el, row, text};
++use rune_kit::markdown::{Block, parse};
++
++use crate::{App, palette::Pal};
++
++#[derive(Clone, PartialEq, Eq)]
++pub(crate) struct Preview {
++    session: String,
++    id: String,
++}
++
++pub(crate) static PREVIEW: Slot<Option<Preview>> = Slot::new();
++pub(crate) static ACTIVE_ANCHOR: Slot<u64> = Slot::new();
++pub(crate) static HYDRATING: Slot<Option<(String, String)>> = Slot::new();
++const CARD: &str = "mod-timeline-card";
++const ROW: f32 = 10.0;
++const LEAVE: Duration = Duration::from_millis(160);
++
++pub(crate) fn poll(s: &mut App, tx: &mut Tx) -> bool {
++    if let Some((server, id)) = s.kernel.slots.untracked(&HYDRATING) {
++        let current = s.pages.server() == server && s.active_session_id() == Some(id.as_str())
++            && s.displayed_session(id) == Some(id.as_str()) && crate::view::session_timeline_visible(s);
++        if !current {
++            *s.kernel.slots.get_mut(&HYDRATING) = None;
++        } else if !s.pages.timeline_history_pending(id) {
++            let id = id.clone();
++            if !s.advance_timeline_history(&id, false, tx) {
++                *s.kernel.slots.get_mut(&HYDRATING) = None;
++            }
++        }
++    }
++    let shown = s.active_session_id().and_then(|id| s.displayed_session(id));
++    let stale_preview = s.kernel.slots.untracked(&PREVIEW).as_ref()
++        .is_some_and(|v| Some(v.session.as_str()) != shown);
++    let anchor = if shown.is_some() && crate::view::session_timeline_visible(s) {
++        crate::plugin_host::services::timeline::active_anchor_stamp(s)
++    } else {
++        0
++    };
++    if stale_preview {
++        *s.kernel.slots.get_mut(&PREVIEW) = None;
++    }
++    let changed = *s.kernel.slots.untracked(&ACTIVE_ANCHOR) != anchor;
++    if changed {
++        *s.kernel.slots.get_mut(&ACTIVE_ANCHOR) = anchor;
++    }
++    stale_preview || changed
++}
++
++pub(super) fn rail(s: &App, p: &Pal, session: &str, header: bool, palette: impl std::hash::Hash) -> Option<El> {
++    let t = rune::Tracked::untracked(&s.transcripts).get(session)?;
++    let revert = session_view::TimelineHost::session_revert(s, session);
++    let more = s.pages.more_above(session);
++    let preview = s.kernel.slots.get(&PREVIEW).as_ref().filter(|v| v.session == session);
++    let at_end = s.timeline_fx.ends.at_end(session);
++    let anchor = *s.kernel.slots.get(&ACTIVE_ANCHOR);
++    let stamp = (session, s.own_transcript_version(session), revert, more, s.pages.server(),
++        header, palette, at_end, anchor, preview.map(|v| v.id.as_str()));
++    if !more && !t.has_user_message() { return None; }
++    Some(rune::region_with("mod-timeline-region", stamp, || {
++        let ids = t.visible_user_message_ids(revert);
++        let active = active_prompt(s, t, session, &ids);
++        let hovered = preview.and_then(|v| ids.iter().position(|id| *id == v.id));
++        let count = ids.len();
++        let mut marks = col().key("mod-timeline-marks").w_full();
++        for (i, id) in ids.iter().enumerate() {
++            marks = marks.child(tick(p, session, id, i, active.as_deref() == Some(*id), hovered, more));
++        }
++        let top = if header { session_view::style::HEADER_H + 8.0 } else { 8.0 };
++        let height = count as f32 * ROW;
++        let track = opencode_ui::scroller::scroller(format!("mod-timeline-scroll-{session}"))
++            .hidden(col().w_full().h(height).shrink().min_h(0.0), marks);
++        let card = hovered.zip(preview).map(|(i, v)| preview_card(p, t, revert, v, i, more));
++        let sid = session.to_owned();
++        let server = s.pages.server().to_owned();
++        col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).paint_order(3)
++            .child(col().key("mod-timeline-rail").pin(Some(4.0), Some(top), None, Some(30.0))
++                .w(24.0).justify_center().child(track)
++                .hover_delays(Duration::from_millis(100), Duration::ZERO)
++                .on_hover_change(move |s: &mut App, inside, tx| {
++                    if inside && s.pages.server() == server && s.active_session_id() == Some(sid.as_str())
++                        && s.pages.more_above(&sid) && s.advance_timeline_history(&sid, true, tx) {
++                        *s.kernel.slots.get_mut(&HYDRATING) = Some((server.clone(), sid.clone()));
++                    }
++                }))
++            .children(card)
++    }))
++}
++
++fn active_prompt(s: &App, t: &Transcript, session: &str, ids: &[&str]) -> Option<String> {
++    if s.timeline_fx.ends.at_end(session) {
++        return ids.last().map(|id| (*id).to_owned());
++    }
++    let index = crate::plugin_host::services::timeline::active_message(s).and_then(|m| t.hot_index_of(&m));
++    let Some(index) = index else { return ids.first().map(|id| (*id).to_owned()); };
++    t.messages[..=index].iter().rev().find_map(|m| match m {
++        Message::User { id, .. } => Some(id.clone()),
++        _ => None,
++    })
++}
++
++fn clear(s: &mut App, preview: &Preview) {
++    if s.kernel.slots.untracked(&PREVIEW).as_ref() == Some(preview) {
++        *s.kernel.slots.get_mut(&PREVIEW) = None;
++    }
++}
++
++fn jump(s: &mut App, preview: &Preview, tx: &mut Tx) {
++    clear(s, preview);
++    if s.transcripts.get(&preview.session).is_some_and(|t| t.hot_index_of(&preview.id).is_none() && t.contains_id(&preview.id)) {
++        s.unpack_all_cold(&preview.session);
++    }
++    crate::message_nav::jump_to(s, &preview.session, &preview.id, tx);
++}
++
++fn tick(p: &Pal, session: &str, id: &str, index: usize, active: bool, hovered: Option<usize>, partial: bool) -> El {
++    let preview = Preview { session: session.to_owned(), id: id.to_owned() };
++    let (width, color) = match hovered.map(|i| i.abs_diff(index)) {
++        Some(0) => (22.0, p.text),
++        Some(1) => (15.0, p.muted),
++        Some(2) => (11.0, p.faint),
++        _ if active => (18.0, p.text),
++        _ => (7.0, p.border),
++    };
++    let key = format!("tick-{id}");
++    let label = format!("第 {}{} 轮", if partial { "已加载的 " } else { "" }, index + 1);
++    row().key(key).role("button").label(label).focusable(true).focus_inset(p).cursor(Cursor::Pointer)
++        .size(24.0, ROW).center_y().preserve_focus_on_press(true)
++        .child(el().key("tick-line").size(width, 2.0).radius(1.0).fill(color).inert().a11y_hidden())
++        .hover_delays(Duration::from_millis(35), LEAVE)
++        .on_hover_change({
++            let preview = preview.clone();
++            move |s: &mut App, inside, tx| {
++                if inside {
++                    *s.kernel.slots.get_mut(&PREVIEW) = Some(preview.clone());
++                } else if !tx.is_hovered(CARD) {
++                    clear(s, &preview);
++                }
++            }
++        })
++        .on_press(move |s: &mut App, tx: &mut Tx| jump(s, &preview, tx))
++}
++
++fn preview_card(p: &Pal, t: &Transcript, revert: Option<&str>, v: &Preview, index: usize, partial: bool) -> El {
++    let cold = t.cold_chunks().iter().find(|c| c.contains_id(&v.id)).and_then(|c| c.decode());
++    let messages = cold.as_deref().unwrap_or(&t.messages[..t.visible_len(revert)]);
++    let start = messages.iter().position(|m| m.id() == v.id);
++    let mut title = String::new();
++    let mut snippet = String::new();
++    let mut answer = String::new();
++    let mut headings = Vec::new();
++    if let Some(i) = start {
++        if let Message::User { text, .. } = &messages[i] {
++            text.with_str(|s| {
++                let mut lines = s.lines().map(str::trim).filter(|line| !line.is_empty());
++                if let Some(first) = lines.next() {
++                    title = compact(first, 55);
++                    snippet = compact_words(lines.flat_map(str::split_whitespace), 180);
++                    if snippet.is_empty() && first.chars().nth(55).is_some() {
++                        snippet = compact(first, 180);
++                    }
++                }
++            });
++        }
++        for m in messages[i + 1..].iter().take_while(|m| !matches!(m, Message::User { .. } | Message::Note { .. }) && Some(m.id()) != revert) {
++            let Message::Assistant(a) = m else { continue };
++            for part in a.parts.iter() {
++                let Part::Text { text } = part else { continue };
++                text.with_str(|body| {
++                    for block in parse(body) {
++                        match block {
++                            Block::Heading(level, inline) if !inline.text.trim().is_empty() => {
++                                headings.push((level, inline.text.trim().to_owned(), a.id.clone()));
++                            }
++                            Block::Para(inline) if answer.is_empty() => answer = compact(&inline.text, 180),
++                            _ => {}
++                        }
++                    }
++                });
++            }
++        }
++    }
++    let files = model::user_files(&v.id);
++    let paths = opencode_kit::mention::user_path_attachments(&v.id);
++    let attachments = files.iter().map(|f| f.name.as_str()).chain(paths.iter().map(|f| f.name.as_str()))
++        .take(6).collect::<Vec<_>>().join("、");
++    if title.is_empty() {
++        title = if attachments.is_empty() { "用户消息".to_owned() } else { "附件消息".to_owned() };
++    }
++    if snippet.is_empty() { snippet = answer; }
++    let sent = opencode_kit::mention::user_created(&v.id).or_else(|| model::user_created(&v.id)).filter(|&ms| ms > 0);
++    let key = format!("tick-{}", v.id);
++    let leave = v.clone();
++    let target = v.clone();
++    let header = row().key("preview-jump").role("button").focusable(true).focus_inset(p)
++        .cursor(Cursor::Pointer).radius(5.0).hover(p.hover).w_full().gap(8.0).center_y()
++        .child(text(title).font(TextStyle::new(13.0, 600.0)).color(p.text).truncate().shrink().min_w(0.0).grow(1.0))
++        .child(text(format!("{}#{}", if partial { "已加载 " } else { "" }, index + 1)).font(TextStyle::new(11.0, 440.0)).color(p.faint))
++        .on_press(move |s: &mut App, tx: &mut Tx| jump(s, &target, tx));
++    let mut card = col().key(CARD).anchored(key.clone(), Side::Right, Align::Center, 6.0)
++        .anchored_in("timeline-stack").anchored_margin(8.0).w(308.0).padding(12.0).gap(6.0)
++        .fill(p.bg_base).radius(13.0).border(1.0, p.border_muted).elevate(p.floating)
++        .hover_delays(Duration::ZERO, LEAVE)
++        .on_hover_change(move |s: &mut App, inside, tx| {
++            if !inside && !tx.is_hovered(&key) { clear(s, &leave); }
++        })
++        .child(header);
++    if let Some(ms) = sent {
++        let at = rune::LocalTime::at(ms);
++        let label = format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", at.year, at.month, at.day, at.hour, at.minute, at.second);
++        card = card.child(text(label).key("preview-time").font(TextStyle::new(11.0, 440.0)).color(p.faint));
++    }
++    if !snippet.is_empty() {
++        card = card.child(text(snippet).key("preview-summary").font(UI_SMALL).color(p.muted).w_full().max_lines(3));
++    }
++    if !attachments.is_empty() {
++        card = card.child(text(format!("附件：{attachments}")).key("preview-attachments").font(UI_SMALL).color(p.muted).w_full().max_lines(2));
++    }
++    if !headings.is_empty() {
++        let height = (headings.len() as f32 * 25.0).min(150.0);
++        let list = col().key("preview-heading-list").w_full().children(headings.into_iter().enumerate().map(|(i, (level, title, message))| {
++            let target = v.clone();
++            row().key(format!("preview-heading-{i}")).role("button").label(title.clone())
++                .focusable(true).focus_inset(p).preserve_focus_on_press(true).cursor(Cursor::Pointer)
++                .w_full().h(25.0).pl(3.0 + 9.0 * f32::from(level.min(4))).pr(5.0).center_y()
++                .radius(5.0).hover(p.hover)
++                .child(text(format!("·  {title}")).font(UI_SMALL).color(p.text).truncate().shrink().min_w(0.0))
++                .on_press(move |s: &mut App, tx: &mut Tx| {
++                    clear(s, &target);
++                    s.open_find_at(&title, &message, tx);
++                })
++        }));
++        card = card.child(el().key("preview-divider").w_full().h(1.0).fill(p.border_muted))
++            .child(opencode_ui::scroller::scroller(format!("preview-headings-{}", v.id))
++                .build::<App>(p, col().w_full().h(height), list));
++    }
++    card
++}
++
++fn compact(src: &str, limit: usize) -> String {
++    compact_words(src.split_whitespace(), limit)
++}
++
++fn compact_words<'a>(words: impl Iterator<Item = &'a str>, limit: usize) -> String {
++    words.flat_map(|word| word.chars().chain(std::iter::once(' ')))
++        .take(limit).collect::<String>().trim_end().to_owned()
++}
+diff --git a/packages/desktop/apps/desktop/src/surfaces/files/reply.rs b/packages/desktop/apps/desktop/src/surfaces/files/reply.rs
+index e2eec53..14d7561 100644
+--- a/packages/desktop/apps/desktop/src/surfaces/files/reply.rs
++++ b/packages/desktop/apps/desktop/src/surfaces/files/reply.rs
+@@ -630,8 +630,12 @@ pub(crate) fn menu(app: &mut App, href: &str, press: PointerPress, tx: &mut Tx)
+         menu.item(Item::new("manager", t!("plugin.file.open.ariaLabel", app = manager)))
+     } else if verified.is_file {
+         // Open uses the same in-app routing as a click, even for files outside the project.
+-        menu.item(Item::new("open", t!("ui.sessionReview.openFile")))
+-            .item(Item::new("manager", t!("plugin.file.view.reveal", app = manager)))
++        let menu = menu.item(Item::new("open", t!("ui.sessionReview.openFile")));
++        #[cfg(windows)]
++        let menu = if opencode_feature_open_in::OpenIn::is_document(&verified.path) {
++            menu.item(Item::new("default-app", "Open in default app"))
++        } else { menu };
++        menu.item(Item::new("manager", t!("plugin.file.view.reveal", app = manager)))
+     } else if verified.is_dir {
+         menu.item(Item::new("manager", t!("plugin.file.view.reveal", app = manager)))
+     } else {
+@@ -641,6 +645,11 @@ pub(crate) fn menu(app: &mut App, href: &str, press: PointerPress, tx: &mut Tx)
+     let open_href = href.to_owned();
+     popup::open(app, menu, press, tx, move |app, id, tx| match id {
+         Some("open") => app.open_reply_link(&open_href, tx),
++        #[cfg(windows)]
++        Some("default-app") if app.can_reveal_outside() => {
++            use opencode_feature_open_in::OpenInHost as _;
++            app.open_in_mut().open_document(reveal_path);
++        }
+         Some("manager") if is_plain_dir && app.can_open_in() => app.open_in_at(crate::open_in::FINDER, &reveal_path),
+         Some("manager") => crate::open_in::reveal_abs(app, reveal_path),
+         _ => {}
+diff --git a/packages/desktop/crates/opencode-kit/src/model/cold_chunks.rs b/packages/desktop/crates/opencode-kit/src/model/cold_chunks.rs
+index d215d3d..1f23dd5 100644
+--- a/packages/desktop/crates/opencode-kit/src/model/cold_chunks.rs
++++ b/packages/desktop/crates/opencode-kit/src/model/cold_chunks.rs
+@@ -160,7 +160,8 @@ impl ColdChunk {
+         while let Some(raw) = r.raw() { if let Ok(id) = std::str::from_utf8(raw) { f(id); } }
+     }
+ 
+-    fn decode(&self) -> Option<Vec<Message>> {
++    /// Read a single chunk without moving it into the live timeline.
++    pub fn decode(&self) -> Option<Vec<Message>> {
+         match &self.0.payload {
+             ChunkPayload::Raw(bytes) => decode_messages(bytes),
+             ChunkPayload::Compressed(bytes) => decode_messages(&decompress(bytes, self.0.raw_len as usize)?),
+diff --git a/packages/desktop/crates/session-view/src/composer/attachments.rs b/packages/desktop/crates/session-view/src/composer/attachments.rs
+index 04870c3..c772504 100644
+--- a/packages/desktop/crates/session-view/src/composer/attachments.rs
++++ b/packages/desktop/crates/session-view/src/composer/attachments.rs
+@@ -311,9 +311,9 @@ pub fn paste<S: ComposerHost>(s: &mut S, content: &ClipboardContent, tx: &mut Tx
+         });
+         return true;
+     }
+-    #[cfg(target_arch = "wasm32")]
+-    let _ = tx;
+-    false
++    FallbackText::from_content(content).is_some_and(|fallback| {
++        !fallback.own_pills && s.composer_paste_text_attachment(&fallback.text, tx)
++    })
+ }
+ 
+ /// Deduplicating push helper for a host's `Vec<Attachment>`; returns `true` if inserted.
+diff --git a/packages/desktop/crates/session-view/src/composer/mod.rs b/packages/desktop/crates/session-view/src/composer/mod.rs
+index 9eb29c7..20804d4 100644
+--- a/packages/desktop/crates/session-view/src/composer/mod.rs
++++ b/packages/desktop/crates/session-view/src/composer/mod.rs
+@@ -366,6 +366,7 @@ pub trait ComposerHost: TimelineHost {
+     fn composer_queue_card_key(&self, _file: &str) -> Option<String> { None }
+     fn composer_remove_attachment(&mut self, _identity: &str) {}
+     fn composer_paste_attachment(&mut self, _attachment: Attachment) -> bool { false }
++    fn composer_paste_text_attachment(&mut self, _text: &str, _tx: &mut Tx) -> bool { false }
+     /// Whether the currently selected model accepts inline image attachments.
+     fn composer_accepts_images(&self) -> bool { true }
+     /// Surfaces a toast when a pasted image is rejected (size limit or non-vision model).
+diff --git a/packages/desktop/crates/session-view/src/pickers/dialog.rs b/packages/desktop/crates/session-view/src/pickers/dialog.rs
+index 3e1f066..51d6c63 100644
+--- a/packages/desktop/crates/session-view/src/pickers/dialog.rs
++++ b/packages/desktop/crates/session-view/src/pickers/dialog.rs
+@@ -177,7 +177,7 @@ fn list<S: PickerHost>(s: &S, p: &Pal) -> El {
+         let lit = active.as_deref() == Some(item.key.as_str());
+         let has_flyout = flyout_model == Some(item.key.as_str());
+         let pin = has_flyout || (is_first_in_group && ws_header.is_some() && item.workspace == Some(WorkspaceRole::Lead));
+-        let is_selected = item.key == selected;
++        let is_selected = super::catalog_model_key(&item.key) == selected;
+         let query = &pk.search.text;
+         list.option_lazy(lit, pin, || memo_model_row(s, p, item, lit, is_selected, query, has_flyout));
+     }
+@@ -208,8 +208,9 @@ fn memo_model_row<S: PickerHost>(
+     query: &str,
+     has_flyout: bool,
+ ) -> El {
+-    let starred = item.group != FAVORITES && s.pickers().prefs.is_favorite(&item.key);
+-    let budget = s.model_budget(&item.key);
++    let model = super::catalog_model_key(&item.key);
++    let starred = item.group != FAVORITES && s.pickers().prefs.is_favorite(model);
++    let budget = s.model_budget(model);
+     let effort = lit.then(|| {
+         let raw = s.model_effort(&item.key).unwrap_or_default();
+         if is_default_effort(&raw) { opencode_i18n::t!("common.default").to_owned() } else { effort_label(&raw) }
+diff --git a/packages/desktop/crates/session-view/src/pickers/drawer.rs b/packages/desktop/crates/session-view/src/pickers/drawer.rs
+index 2a396f0..7a6121b 100644
+--- a/packages/desktop/crates/session-view/src/pickers/drawer.rs
++++ b/packages/desktop/crates/session-view/src/pickers/drawer.rs
+@@ -113,7 +113,8 @@ fn provider<S: PickerHost>(s: &S, p: &Pal, items: &[Item], selected: &str) -> El
+         col().key("card").w_full().radius(8.0).fill(p.layer1).box_shadow(Pal::ring_in(p.border_muted)),
+         |card, (i, item)| {
+             let pick = item.key.clone();
+-            let starred = s.pickers().prefs.is_favorite(&item.key);
++            let model = super::catalog_model_key(&item.key);
++            let starred = s.pickers().prefs.is_favorite(model);
+             let corners = [if i == 0 { 8.0 } else { 0.0 }, if i == 0 { 8.0 } else { 0.0 }, if i + 1 == n { 8.0 } else { 0.0 }, if i + 1 == n { 8.0 } else { 0.0 }];
+             let mut opt = row()
+                 .key(format!("option-{}", item.key))
+@@ -132,7 +133,7 @@ fn provider<S: PickerHost>(s: &S, p: &Pal, items: &[Item], selected: &str) -> El
+                     .child(text(item.label.clone()).font(ROW).color(p.text).truncate().shrink().min_w(0.0))
+                     // The drawer leaves Favorites out, so every favorite shows its star here.
+                     .children(starred.then(|| super::dialog::favorite_star(p))))
+-                .children((item.key == selected).then(|| icon(&ic::CHECK, 14.0).color(p.icon)));
++                .children((model == selected).then(|| icon(&ic::CHECK, 14.0).color(p.icon)));
+             if starred {
+                 opt = opt.description_static(opencode_i18n::t!("rune.model.favorited"));
+             }
+diff --git a/packages/desktop/crates/session-view/src/pickers/flyout.rs b/packages/desktop/crates/session-view/src/pickers/flyout.rs
+index 3c53517..9b21572 100644
+--- a/packages/desktop/crates/session-view/src/pickers/flyout.rs
++++ b/packages/desktop/crates/session-view/src/pickers/flyout.rs
+@@ -37,7 +37,7 @@ pub trait EffortFlyout: PickerHost + Sized + 'static {
+ 
+     /// Picks the model `key` with `effort` ("" for its default).
+     fn choose_effort(&mut self, key: &str, effort: &str, tx: &mut Tx) {
+-        self.pickers_mut().stage_effort(key, effort);
++        self.pickers_mut().stage_effort(super::catalog_model_key(key), effort);
+         self.choose_picker_tx(key, tx);
+     }
+ }
+@@ -59,7 +59,7 @@ pub fn active_option_key<S: PickerHost>(s: &S) -> Option<String> {
+     let pk = s.pickers();
+     let flyout = pk.hover.flyout_model().filter(|_| pk.open() == Some(Kind::Model))?;
+     let i = pk.hover.option()?;
+-    let model = pk.catalog.models.iter().find(|m| m.key.as_ref() == flyout)?;
++    let model = pk.catalog.models.iter().find(|m| m.key.as_ref() == super::catalog_model_key(flyout))?;
+     Some(match i {
+         0 => "effort-default".to_owned(),
+         i => model.variants.get(i - 1).map_or_else(|| "effort-favorite".into(), |v| format!("effort-{v}")),
+@@ -73,12 +73,13 @@ pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
+     if !s.picker_items().iter().any(|it| it.key == flyout) {
+         return None;
+     }
+-    let model = pk.catalog.models.iter().find(|m| m.key.as_ref() == flyout)?;
++    let model_key = super::catalog_model_key(flyout);
++    let model = pk.catalog.models.iter().find(|m| m.key.as_ref() == model_key)?;
+     let keyed = active_option_key(s);
+     let lit = keyed.as_deref().or_else(|| pk.hover.lit());
+     let now = s.model_effort(flyout).unwrap_or_default();
+     let mut list = col().key("effort-options").w_full().py(MENU.inset);
+-    if let Some((label, reached)) = s.model_budget(flyout) {
++    if let Some((label, reached)) = s.model_budget(model_key) {
+         list = list.child(text(label).font(UI).color(if reached { p.v2.danger.fg } else { p.muted }).padding(8.0)).child(separator(p, "budget-rule"));
+     }
+     let measure = |text: &str, style| rune::text::measure(text, &[], style, None).0;
+@@ -97,7 +98,7 @@ pub fn view<S: PickerHost>(s: &S, p: &Pal) -> Option<El> {
+         list = list.child(item::<S>(p, lit, &id, "menuitemradio", Some(is_checked), &label, indicator, move |s: &mut S, tx: &mut Tx| s.choose_effort(&key, &effort, tx)));
+     }
+     list = list.child(separator(p, "effort-separator"));
+-    let favorite = if pk.prefs.is_favorite(flyout) { opencode_i18n::t!("dialog.model.unfavorite") } else { opencode_i18n::t!("dialog.model.favorite") };
++    let favorite = if pk.prefs.is_favorite(model_key) { opencode_i18n::t!("dialog.model.unfavorite") } else { opencode_i18n::t!("dialog.model.favorite") };
+     let fav_caps = crate::keymap::Bind::Favorite.keycaps();
+     flyout_w = flyout_w.max(row_chrome + measure(favorite, UI) + crate::keycap::chord_width(&fav_caps, crate::keycap::Size::Sm));
+     let key = flyout.to_owned();
+diff --git a/packages/desktop/crates/session-view/src/pickers/host.rs b/packages/desktop/crates/session-view/src/pickers/host.rs
+index e5c8548..5493027 100644
+--- a/packages/desktop/crates/session-view/src/pickers/host.rs
++++ b/packages/desktop/crates/session-view/src/pickers/host.rs
+@@ -244,6 +244,7 @@ pub trait PickerHost: ComposerHost {
+     /// The effort the model `key` would run with if picked now: "" for its default, or none
+     /// when it has no efforts to choose.
+     fn model_effort(&self, key: &str) -> Option<String> {
++        let key = super::catalog_model_key(key);
+         let pk = self.pickers();
+         let m = pk.catalog.models.iter().find(|m| m.key.as_ref() == key).filter(|m| !m.variants.is_empty())?;
+         let s = self.selection();
+@@ -259,6 +260,7 @@ pub trait PickerHost: ComposerHost {
+     /// Moves the model `key`'s staged effort `step` along Default and its efforts; false when it
+     /// has none.
+     fn step_effort(&mut self, key: &str, step: i64) -> bool {
++        let key = super::catalog_model_key(key);
+         let Some(now) = self.model_effort(key) else { return false };
+         let Some(m) = self.pickers().catalog.models.iter().find(|m| m.key.as_ref() == key) else { return false };
+         let options: Vec<String> = std::iter::once(String::new()).chain(m.variants.iter().cloned()).collect();
+@@ -270,12 +272,15 @@ pub trait PickerHost: ComposerHost {
+ 
+     /// Stars or unstars a model (⌘F on the highlighted row, or Favorite in its flyout).
+     fn toggle_favorite(&mut self, key: &str, by_pointer: bool) {
++        let model = super::catalog_model_key(key);
++        self.pickers_mut().toggle_favorite_key(model);
++        let items = self.picker_items();
++        let key = if items.iter().any(|item| item.key == key) {
++            key
++        } else {
++            items.iter().find(|item| super::catalog_model_key(&item.key) == model).map_or(key, |item| item.key.as_str())
++        };
+         let pk = self.pickers_mut();
+-        pk.toggle_favorite_key(key);
+-        // The row moves between groups; the highlight goes with it, and typing still searches.
+-        // From the keys the list follows the row to its new place; a press in the flyout
+-        // leaves the list where it is, as a row the pointer lit is not scrolled to when the
+-        // list reorders (official `search-list.tsx` `setActive(key, "pointer")`, opencode#65649).
+         if by_pointer { pk.point(key.to_owned()) } else { pk.activate(key.to_owned()) }
+         let focused = pk.open() == Some(Kind::Model);
+         pk.search.focused = focused;
+@@ -463,7 +468,8 @@ pub trait PickerHost: ComposerHost {
+             self.picker_choose_project(key, tx);
+             return;
+         }
+-        if !self.apply_selection_for(kind, key) { return; }
++        let value = if kind == Kind::Model { super::catalog_model_key(key) } else { key };
++        if !self.apply_selection_for(kind, value) { return; }
+         tx.color_motion(rune::Spring::NONE);
+         self.close_picker_with(menu::CloseReason::Picked, tx);
+     }
+diff --git a/packages/desktop/crates/session-view/src/pickers/host/keys.rs b/packages/desktop/crates/session-view/src/pickers/host/keys.rs
+index f996840..e5f8aec 100644
+--- a/packages/desktop/crates/session-view/src/pickers/host/keys.rs
++++ b/packages/desktop/crates/session-view/src/pickers/host/keys.rs
+@@ -106,7 +106,7 @@ pub(super) fn picker_keys<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx)
+ fn flyout_key<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+     let Some(index) = s.pickers().hover.option() else { return false };
+     let Some(id) = s.pickers().hover.flyout_model().map(str::to_owned) else { return false };
+-    let Some(model) = s.pickers().catalog.models.iter().find(|m| m.key.as_ref() == id) else { return false };
++    let Some(model) = s.pickers().catalog.models.iter().find(|m| m.key.as_ref() == crate::pickers::catalog_model_key(&id)) else { return false };
+     let count = model.variants.len() + 2;
+     let backward = if opencode_i18n::direction() == opencode_i18n::Direction::Ltr { Key::Left } else { Key::Right };
+     let option = match &ev.key {
+diff --git a/packages/desktop/crates/session-view/src/pickers/host/models.rs b/packages/desktop/crates/session-view/src/pickers/host/models.rs
+index 720d926..ff9c7fb 100644
+--- a/packages/desktop/crates/session-view/src/pickers/host/models.rs
++++ b/packages/desktop/crates/session-view/src/pickers/host/models.rs
+@@ -34,8 +34,8 @@ fn group_by_provider<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<(St
+ 
+ /// The model list, as Desktop's (`packages/app/src/providers/models/picker-sections.ts`
+ /// `pickerSections`, `select-dialog.tsx`): with no search, Favorites then Recent lead it, each
+-/// only when it has a model (with their provider after the name), and their models leave their
+-/// provider's group, so none is listed twice. Console workspace providers list together at the
++/// only when it has a model, with their provider after the name. These are shortcuts; the model
++/// also remains in its provider or Free section. Console workspace providers list together at the
+ /// first managed provider's position (even when a search hides the workspace root). Free models
+ /// leave their provider for a group of their own, always last (both when browsing and searching).
+ ///
+@@ -49,7 +49,8 @@ fn group_by_provider<'a>(models: impl IntoIterator<Item = &'a Model>) -> Vec<(St
+ pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
+     // Rows are grouped by the provider's id; the header says its name as sent.
+     let item = |m: &Model, group: &str, heading: &str, note: bool| Item {
+-        key: m.key.to_string(), label: m.name.to_string(), group: group.to_owned(), heading: heading.to_owned(),
++        key: if note { format!("{group}\0{}", m.key) } else { m.key.to_string() },
++        label: m.name.to_string(), group: group.to_owned(), heading: heading.to_owned(),
+         note: if note { m.group.to_string() } else { String::new() }, free: m.free(), latest: m.latest(),
+         workspace: None,
+     };
+@@ -110,7 +111,7 @@ pub(super) fn model_items(pk: &Pickers, current: &str) -> Vec<Item> {
+         );
+         let mut rest: Vec<(usize, &Model)> = dedup_aliases(
+             pk.catalog.models.iter()
+-                .filter(|m| !m.is_speed() && pk.visible(m) && matches_provider(m) && !favorites.iter().chain(&recent).any(|x| same_name(m, x))),
++                .filter(|m| !m.is_speed() && pk.visible(m) && matches_provider(m)),
+             current,
+             prefs,
+         )
+diff --git a/packages/desktop/crates/session-view/src/pickers/mod.rs b/packages/desktop/crates/session-view/src/pickers/mod.rs
+index abc1b0d..b3b1efc 100644
+--- a/packages/desktop/crates/session-view/src/pickers/mod.rs
++++ b/packages/desktop/crates/session-view/src/pickers/mod.rs
+@@ -124,6 +124,11 @@ pub struct Item {
+     pub workspace: Option<WorkspaceRole>,
+ }
+ 
++/// Model actions take the catalog key; focus and hover take the unique row key.
++pub(super) fn catalog_model_key(row_key: &str) -> &str {
++    row_key.split_once('\0').map_or(row_key, |(_, key)| key)
++}
++
+ impl Item {
+     pub fn new(key: impl Into<String>, label: impl Into<String>) -> Item {
+         Item { key: key.into(), label: label.into(), ..Item::default() }
+diff --git a/packages/desktop/crates/session-view/src/timeline/parts.rs b/packages/desktop/crates/session-view/src/timeline/parts.rs
+index a37e88e..820902a 100644
+--- a/packages/desktop/crates/session-view/src/timeline/parts.rs
++++ b/packages/desktop/crates/session-view/src/timeline/parts.rs
+@@ -369,9 +369,7 @@ pub(super) fn footer_stamp<S: TimelineHost>(s: &S, t: &Transcript, id: &str) ->
+     h.finish()
+ }
+ 
+-/// When user message `id` was sent, as its menu and the time under its bubble name it: "Today,
+-/// 6:03 AM", "Yesterday, …", "Nov 7, 6:03 AM", then "Nov 7, 2025, 6:03 AM". `now` is the app's
+-/// clock (ms); prompt row memos key on the label, so it turns over at midnight.
++/// When user message `id` was sent, as shown under its bubble and in its menu.
+ pub fn sent_label(id: &str, now: i64) -> Option<String> {
+     ui::sent_label(id, now)
+ }
+diff --git a/packages/desktop/crates/session-view/src/timeline/parts_ui.rs b/packages/desktop/crates/session-view/src/timeline/parts_ui.rs
+index 5ca993a..9ec40bb 100644
+--- a/packages/desktop/crates/session-view/src/timeline/parts_ui.rs
++++ b/packages/desktop/crates/session-view/src/timeline/parts_ui.rs
+@@ -203,8 +203,7 @@ pub(super) fn prompt_footer(
+         .gap(4.0)
+         .center_y()
+         .children(copy)
+-        .children(actions)
+-        .children(time);
++        .children(actions);
+     let items = if open || crate::style::hover_none() {
+         items.opacity(1.0).opacity_motion(INSTANT)
+     } else {
+@@ -221,7 +220,8 @@ pub(super) fn prompt_footer(
+             .center_y()
+             .hover_group_shared(hover)
+             .hover_motion(INSTANT, INSTANT)
+-            .child(items),
++            .child(items)
++            .children(time),
+     )
+ }
+ 
+@@ -276,7 +276,7 @@ fn relative_age(at_ms: i64, now_ms: i64) -> String {
+ thread_local! {
+     static ABS_CACHE: std::cell::RefCell<(i64, String, std::collections::HashMap<i64, String>)> =
+         std::cell::RefCell::new((i64::MIN, String::new(), std::collections::HashMap::new()));
+-    /// [`sent_label`]'s labels by sent minute, for one `now` minute and locale (as `ABS_CACHE`).
++    /// [`sent_label`]'s labels by sent second, for one `now` minute and locale (as `ABS_CACHE`).
+     static SENT_CACHE: std::cell::RefCell<(i64, String, std::collections::HashMap<i64, String>)> =
+         std::cell::RefCell::new((i64::MIN, String::new(), std::collections::HashMap::new()));
+ }
+@@ -311,20 +311,17 @@ pub(super) fn cache_bytes() -> usize {
+         .fold(0usize, usize::saturating_add)
+ }
+ 
+-/// When user message `id` was sent, as its menu names it (`message-content.tsx:313-336`): "Today,
+-/// 6:03 AM" or "Yesterday, …" by the local calendar, then "Nov 7, 6:03 AM" this year, then
+-/// "Nov 7, 2025, 6:03 AM". `now` is the app's clock (ms). Cached per `(sent minute, now minute,
+-/// locale)` so a timeline build skips `rune::LocalTime::at` for prompts it already labelled.
++/// When the user message was sent, in the system time zone and precise to the second.
+ pub(super) fn sent_label(id: &str, now: i64) -> Option<String> {
+     let ms = opencode_kit::mention::user_created(id)
+         .or_else(|| model::user_created(id).filter(|&at| at > 0))?;
+-    let (at_min, now_min) = (ms.div_euclid(60_000), now.div_euclid(60_000));
++    let (at_second, now_min) = (ms.div_euclid(1_000), now.div_euclid(60_000));
+     let locale = opencode_i18n::locale().id();
+     Some(
+         SENT_CACHE.with_borrow_mut(|(cached_min, cached_locale, map)| {
+             if *cached_min != now_min
+                 || cached_locale != locale
+-                || (map.len() >= 1024 && !map.contains_key(&at_min))
++                || (map.len() >= 1024 && !map.contains_key(&at_second))
+             {
+                 map.clear();
+                 *cached_min = now_min;
+@@ -333,43 +330,19 @@ pub(super) fn sent_label(id: &str, now: i64) -> Option<String> {
+                     cached_locale.push_str(locale);
+                 }
+             }
+-            map.entry(at_min)
+-                .or_insert_with(|| format_sent(ms, now))
++            map.entry(at_second)
++                .or_insert_with(|| local_timestamp(ms))
+                 .clone()
+         }),
+     )
+ }
+ 
+-fn format_sent(ms: i64, now: i64) -> String {
+-    use opencode_i18n::date::{self, Style};
+-    let (sent, today) = (
+-        crate::turn_errors::moment(rune::LocalTime::at(ms)),
+-        crate::turn_errors::moment(rune::LocalTime::at(now)),
+-    );
+-    let days = today.days() - sent.days();
+-    // Today and Yesterday as `RelativeTimeFormat` names them, capitalised.
+-    if let Some(day) = date::relative_day(-days).filter(|_| days >= 0) {
+-        let mut word = day.chars();
+-        let first = word
+-            .next()
+-            .map(|c| c.to_uppercase().collect::<String>())
+-            .unwrap_or_default();
+-        return format!(
+-            "{first}{}, {}",
+-            word.as_str(),
+-            date::format(Style::Time, sent)
+-        );
+-    }
+-    date::format(
+-        if sent.year == today.year {
+-            Style::MonthDayTime
+-        } else {
+-            Style::DateTime
+-        },
+-        sent,
+-    )
++pub(crate) fn local_timestamp(ms: i64) -> String {
++    let at = rune::LocalTime::at(ms);
++    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", at.year, at.month, at.day, at.hour, at.minute, at.second)
+ }
+ 
++
+ /// Sent-time tooltip on response duration (`SentTimeTooltip`, `message-content.tsx:130-163`, `opencode#67995`).
+ /// Caches formatted absolute timestamps per `(at_minute, now_minute, locale)` so repeated row/tail
+ /// builds within a minute skip `rune::LocalTime::at` (`localtime_r` / `tzsetwall_basic` on macOS)
+diff --git a/packages/desktop/features/open-in/src/lib.rs b/packages/desktop/features/open-in/src/lib.rs
+index 55ce8e1..9e64ebd 100644
+--- a/packages/desktop/features/open-in/src/lib.rs
++++ b/packages/desktop/features/open-in/src/lib.rs
+@@ -138,6 +138,8 @@ pub trait Launcher: Send + Sync + 'static {
+     /// Opens `path` in the app found by `app`, or in its default app (a folder in the file manager).
+     /// With `root`, an editor opens that folder as its project and focuses `path` inside it.
+     fn open(&self, path: &str, root: Option<&str>, app: Option<&str>) -> Result<(), String>;
++    #[cfg(windows)]
++    fn open_document(&self, path: &str) -> Result<(), String> { self.reveal(path) }
+     /// Shows `path` selected in the file manager.
+     fn reveal(&self, path: &str) -> Result<(), String>;
+ }
+@@ -458,6 +460,21 @@ impl OpenIn {
+         self.launch("", path, None, true);
+     }
+ 
++    #[cfg(windows)]
++    pub fn open_document(&mut self, path: String) {
++        if self.busy() { return; }
++        self.launch = LaunchState::Launching;
++        let launcher = self.launcher.clone();
++        self.done.request((), move |()| launcher.open_document(&path));
++    }
++
++    #[cfg(windows)]
++    pub fn is_document(path: &str) -> bool {
++        let ext = std::path::Path::new(path).extension().and_then(|ext| ext.to_str());
++        ext.is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(),
++            "txt" | "md" | "log" | "json" | "csv" | "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "wav" | "mp3" | "mp4"))
++    }
++
+     /// Launches `app` on `path` in the background (or reveals `path` in the file manager); an
+     /// editor that opens projects opens `root` around it.
+     pub fn launch(&mut self, app: &str, path: String, root: Option<String>, reveal: bool) {
+diff --git a/packages/desktop/features/open-in/src/windows.rs b/packages/desktop/features/open-in/src/windows.rs
+index 787fc15..cb683ba 100644
+--- a/packages/desktop/features/open-in/src/windows.rs
++++ b/packages/desktop/features/open-in/src/windows.rs
+@@ -28,6 +28,14 @@ impl Launcher for Win {
+         apps.iter().copied().filter(|app| resolve(app, |k| std::env::var_os(k)).is_some()).collect()
+     }
+ 
++    fn open_document(&self, path: &str) -> Result<(), String> {
++        let file = browser_policy::verify_local_path(path).map_err(|e| e.to_string())?;
++        if !file.is_file || !crate::OpenIn::is_document(&file.path) { return Err("Not a supported document".into()); }
++        if harness_log::record("openDocument", &[("path", &file.path)]) || rune::is_headless() { return Ok(()); }
++        let path = Path::new(&file.path);
++        shell_execute(path, None, path.parent().unwrap_or(path))
++    }
++
+     fn open(&self, path: &str, root: Option<&str>, app: Option<&str>) -> Result<(), String> {
+         // Verify local fixed drive, non-subst-UNC, and zero reparse points BEFORE touching disk
+         // or launching any external application.
+diff --git a/packages/desktop/features/settings/src/new_navigation.rs b/packages/desktop/features/settings/src/new_navigation.rs
+index 73590f1..16138b9 100644
+--- a/packages/desktop/features/settings/src/new_navigation.rs
++++ b/packages/desktop/features/settings/src/new_navigation.rs
+@@ -119,43 +119,38 @@ pub struct NavigationSettings {
+     /// Each row's second line names its server, once more than one is connected.
+     pub show_server: bool,
+     pub row_actions: Vec<RowAction>,
+-    /// Subagents, archived sessions and the running shelf are always off: the menu no longer
+-    /// offers them, so saved values are ignored.
++    /// Subagent visibility, archive list and Running shelf behavior.
+     pub subagents: bool,
+     pub archived: bool,
+     pub running_at_bottom: bool,
+     pub auto_archive: AutoArchive,
+ }
+ 
+-/// Desktop defaults to Top tabs (`Tabs` + `Top`), matching `TabLayout::Horizontal`, so
+-/// brand-new users and users switching from Sidebar to Tabs land on top tabs unless they
+-/// explicitly choose `Side` or `Sessions`.
++/// The Mod defaults to the sidebar; the separate Tabs layout still defaults to top tabs.
+ impl Default for NavigationSettings {
+     fn default() -> Self {
+         Self {
+-            mode: NavMode::Tabs,
++            mode: NavMode::Sessions,
+             tab_position: TabPosition::Top,
+-            group_by: GroupBy::None,
++            group_by: GroupBy::Project,
+             row_details: RowDetails::Compact,
+             row_layout: None,
+             show_project: false,
+             show_server: false,
+             row_actions: vec![RowAction::Pin],
+             subagents: false,
+-            archived: false,
+-            running_at_bottom: false,
++            archived: true,
++            running_at_bottom: true,
+             auto_archive: AutoArchive::Never,
+         }
+     }
+ }
+ 
+ impl NavigationSettings {
+-    /// Rows are always compact for now; the project and server second line replaces the
+-    /// Detailed and Custom layouts.
+-    /// The plain sidebar: no grouping and no second line.
+-    /// Builds without the options menu always use it, whatever an earlier build saved.
++    /// Default to compact directory groups, preserving an explicit status grouping.
+     fn plain(self) -> Self {
+-        Self { group_by: GroupBy::None, show_project: false, show_server: false, ..self }
++        let group_by = if self.group_by == GroupBy::Status { GroupBy::Status } else { GroupBy::Project };
++        Self { group_by, ..self }
+     }
+ 
+     pub fn shown_layout(&self) -> Option<RowLayout> {
+@@ -204,7 +199,7 @@ impl NavigationSettings {
+             .map(|a| normalize_row_actions(&a.iter().filter_map(|x| RowAction::parse(x.as_str()?)).collect::<Vec<_>>()))
+             .unwrap_or(d.row_actions);
+         let parsed = Self {
+-            mode: NavMode::parse(v["mode"].as_str()),
++            mode: v["mode"].as_str().map_or(d.mode, |mode| NavMode::parse(Some(mode))),
+             tab_position: TabPosition::parse(v["tabPosition"].as_str()),
+             group_by: GroupBy::parse(v["groupBy"].as_str()),
+             row_details: RowDetails::parse(v["rowDetails"].as_str()),
+@@ -213,10 +208,10 @@ impl NavigationSettings {
+             row_layout: RowLayout::from_json(&v["rowLayout"]),
+             row_actions: actions,
+             subagents: false,
+-            archived: false,
+-            running_at_bottom: false,
++            archived: true,
++            running_at_bottom: true,
+             auto_archive: AutoArchive::parse(v["autoArchive"].as_str()),
+         };
+-        if options_available() { parsed } else { parsed.plain() }
++        parsed.plain()
+     }
+ }
+diff --git a/packages/desktop/features/tips/src/queue.rs b/packages/desktop/features/tips/src/queue.rs
+index 67e887a..8889fa3 100644
+--- a/packages/desktop/features/tips/src/queue.rs
++++ b/packages/desktop/features/tips/src/queue.rs
+@@ -73,7 +73,7 @@ impl Tip {
+     fn applies(self, installed: &Installed) -> bool {
+         match self {
+             Tip::Browse => !installed.browse,
+-            Tip::Hex => !installed.touch && installed.hex == Some(false),
++            Tip::Hex => false, // The Mod already includes microphone transcription.
+             Tip::Mobile => !installed.touch && !cfg!(target_arch = "wasm32"),
+         }
+     }
+diff --git a/packages/desktop/plugins/btw/init.js b/packages/desktop/plugins/btw/init.js
+index fee777e..8f02189 100644
+--- a/packages/desktop/plugins/btw/init.js
++++ b/packages/desktop/plugins/btw/init.js
+@@ -21,7 +21,8 @@ module.exports = plugin.defineWindow((ctx) => {
+     const Server = ctx.GetService("Server");
+     const Layout = ctx.GetService("Layout");
+     const System = ctx.GetService("System");
+-    const Toast = ctx.GetService("Toast");
++    const Dialog = ctx.GetService("Dialog");
++    const Timeline = ctx.GetService("Timeline");
+     const Store = ctx.GetService("Store");
+     const chats = Store.SessionValue("chats", { chats: [] });
+     const state = machine.new();
+@@ -60,13 +61,18 @@ module.exports = plugin.defineWindow((ctx) => {
+         }
+     }
+ 
+-    function generate(session, id, attempt, question) {
++    function generate(session, id, attempt, info) {
++        const requestOptions = { server: info.server, directory: info.directory };
++        const history = (info.history ?? []).slice(-24).map(({ question, answer, quote }) => ({ question, answer, quote }));
++        const turns = info.override ? Timeline.Turns(session).slice(-24).map(({ role, text }) => ({ role, text })) : [];
++        const context = info.override ? `\n\nRecent main conversation:\n${JSON.stringify(turns).slice(-32000)}` : "";
++        const companion = history.length ? `\n\nPrevious side questions and answers:\n${JSON.stringify(history).slice(-32000)}` : "";
++        const prompt = `${INSTRUCTIONS}${context}${companion}\n\n${info.quote ? `Quoted text:\n${info.quote}\n\n` : ""}Current side question:\n${info.question}`;
+         // No client deadline: the server ends a stalled request with the provider's timeouts and
+         // answers it as a failure (`packages/gui-plugins/src/btw/model.ts`, `opencode#67674`).
+         task.spawn(async () => {
+-            const res = await Server.RequestAsync("POST", `/api/session/${session}/generate`, {
+-                prompt: `${INSTRUCTIONS}\n\n${question}`,
+-            });
++            const endpoint = info.override ? "/api/experimental/generate/text" : `/api/session/${session}/generate`;
++            const res = await Server.RequestAsync("POST", endpoint, info.override ? { prompt, model: info.model } : { prompt }, requestOptions);
+             if (!res.ok) {
+                 const message = res.error ? res.error.trim() : null;
+                 settle(session, id, attempt, {
+@@ -104,16 +110,13 @@ module.exports = plugin.defineWindow((ctx) => {
+             if (effect.type === "persist-question") {
+                 const info = effect.info;
+                 update(session, (list) => {
+-                    list.push({
+-                        id: effect.id,
+-                        question: info.question,
+-                        agent: info.agent,
+-                        model: info.model,
+-                        created: info.created,
+-                    });
++                    const index = list.findIndex((chat) => chat.id === effect.id);
++                    const chat = { ...info, id: effect.id };
++                    if (index < 0) list.push(chat);
++                    else list[index] = chat;
+                 });
+             } else if (effect.type === "open-tab") {
+-                Layout.OpenPanel("main", { instance: effect.id });
++                Layout.OpenPanel("main", { instance: "companion" });
+             } else if (effect.type === "persist-answer") {
+                 update(session, (list) => {
+                     for (const c of list) {
+@@ -138,7 +141,7 @@ module.exports = plugin.defineWindow((ctx) => {
+                     }
+                 });
+             } else if (effect.type === "generate") {
+-                generate(session, effect.id, effect.attempt, effect.question);
++                generate(session, effect.id, effect.attempt, effect.info);
+             }
+         }
+     }
+@@ -156,6 +159,40 @@ module.exports = plugin.defineWindow((ctx) => {
+         return [s, s.agent, model];
+     }
+ 
++    const drafts = {};
++    const choices = {};
++    const active = {}, quotes = {};
++    function current(session) {
++        const list = saved(session);
++        return machine.find(list, active[session])?.id || list[list.length - 1]?.id;
++    }
++    function ask(input, quote) {
++        const [session, agent, model] = routed();
++        if (!session) return;
++        const question = (input || "").trim();
++        const now = System.Now();
++        counter += 1;
++        const id = `${now.toString(16)}${counter.toString(16).padStart(4, "0")}`;
++        const prior = current(session.id);
++        if (prior && !question && (!quote || !quotes[prior])) {
++            active[session.id] = prior;
++            if (quote) quotes[prior] = quote;
++            Layout.OpenPanel("main", { instance: "companion" });
++            refresh();
++            return;
++        }
++        active[session.id] = id;
++        if (quote) quotes[id] = quote;
++        const info = { question, created: now, agent, model, server: session.serverId, directory: session.directory };
++        if (question) {
++            dispatch(session.id, { type: "asked", session: session.id, id, info });
++        } else {
++            update(session.id, (list) => list.push({ ...info, id }));
++            Layout.OpenPanel("main", { instance: "companion" });
++            refresh();
++        }
++    }
++
+     const env = {
+         I18n,
+         Models: ctx.GetService("Models"),
+@@ -163,23 +200,81 @@ module.exports = plugin.defineWindow((ctx) => {
+         System,
+         state,
+         saved,
++        current, quotes,
++        select: (session, id) => { active[session] = id; refresh(); },
++        add: (session) => {
++            const [s, agent, model] = routed();
++            if (!s || s.id !== session) return;
++            const created = System.Now();
++            const id = `${created.toString(16)}-${++counter}`;
++            update(session, list => list.push({ id, created, agent, model, question: "", server: s.serverId, directory: s.directory }));
++            active[session] = id;
++            refresh();
++        },
++        remove: (session, id) => {
++            dispatch(session, { type: "removed", session, id });
++            delete drafts[id]; delete choices[id]; delete quotes[id]; delete env.copied[id];
++            if (!current(session)) env.add(session);
++            refresh();
++        },
+         copied: {},
+         refresh,
+         unread: (session, id) => unread[`${session}\n${id}`] === true,
++        editor: (id) => drafts[id] || (drafts[id] = ctx.CreateEditor("")),
++        selectedModel: (id, info) => Object.hasOwn(choices, id) ? choices[id] : (info.override ? info.model : null),
++        pickModel: (session, id) => task.spawn(async () => {
++            const models = env.Models.List();
++            const options = [{ value: "session", label: "跟随主会话" }, ...models.map((model, index) => ({
++                value: String(index), label: model.name || model.modelId, group: model.providerName || model.providerId,
++            }))];
++            const value = await Dialog.SelectAsync({ title: "伴侣模型", placeholder: "搜索模型…", options });
++            if (value == null || !machine.find(saved(session), id)) return;
++            const model = value === "session" ? null : models[Number(value)];
++            choices[id] = model ? { providerID: model.providerId, id: model.modelId } : null;
++            refresh();
++        }),
++        follow: (session, id, input) => {
++            const question = (input || "").trim();
++            const [routedSession, agent, model] = routed();
++            const previous = machine.find(saved(session), id);
++            if (!question || routedSession?.id !== session || !previous) return;
++            const [phase] = machine.view(state, saved(session), session, id);
++            if (phase.kind === "running") return;
++            const { question: priorQuestion, answer, duration, created, model: priorModel, agent: priorAgent } = previous;
++            const history = previous.history ?? [];
++            const selected = env.selectedModel(id, previous);
++            dispatch(session, {
++                type: "followed", session, id,
++                info: {
++                    question, quote: quotes[id], created: System.Now(), agent: selected ? null : agent, model: selected ?? model,
++                    server: routedSession.serverId, directory: routedSession.directory, override: selected != null,
++                    history: answer ? [...history, { question: priorQuestion, quote: previous.quote, answer, duration, created, model: priorModel, agent: priorAgent }] : history,
++                },
++            });
++            env.editor(id).SetText("");
++            delete quotes[id];
++            refresh();
++        },
+         retry: (session, id) => {
+-            const [, agent, model] = routed();
+             dispatch(session, {
+                 type: "retried",
+                 session,
+                 id,
+                 now: System.Now(),
+                 saved: machine.find(saved(session), id),
+-                agent,
+-                model,
+             });
+         },
+     };
+ 
++    ctx.AddCommand({
++        id: "quote",
++        title: I18n.T("command.title"),
++        hidden: true,
++        requiresSession: true,
++        enabled: () => !Layout.Narrow(),
++        run: (input) => { if (input) ask("", input); return null; },
++    });
++
+     ctx.AddCommand({
+         id: "ask",
+         title: I18n.T("command.title"),
+@@ -187,72 +282,32 @@ module.exports = plugin.defineWindow((ctx) => {
+         group: I18n.T("category.session"),
+         section: "session",
+         slash: { name: "btw", arguments: true },
+-        hidden: true,
++        bind: "alt+b",
+         // Offered only while a session is open in a desktop-width window.
+         requiresSession: true,
+         enabled: () => !Layout.Narrow(),
+-        run: (input) => {
+-            const question = (input || "").trim();
+-            if (question === "") {
+-                Toast.Info(I18n.T("question.required"));
+-                return null;
+-            }
+-            const [session, agent, model] = routed();
+-            if (session == null) {
+-                return null;
+-            }
+-            const now = System.Now();
+-            counter += 1;
+-            const id = `${now.toString(16)}${counter.toString(16).padStart(4, "0")}`;
+-            dispatch(session.id, {
+-                type: "asked",
+-                session: session.id,
+-                id,
+-                info: { question, created: now, agent, model },
+-            });
+-            return null;
+-        },
++        run: (input) => { ask(input); return null; },
+     });
+ 
+-    // One tab per question, titled by it.
++    // One native pane, with independent conversation tabs inside it.
+     ctx.AddPanel({
+         id: "main",
+         title: I18n.T("tab.title"),
+         icon: "comment",
+         transient: true,
+-        list: (session, open) => {
+-            const stored = saved(session);
+-            const tabs = [];
+-            for (const id of open) {
+-                const question = machine.tab(state, stored, session, id);
+-                if (question) {
+-                    tabs.push({ instance: id, title: question });
+-                }
+-            }
+-            return tabs;
+-        },
++        list: (session, open) => open.includes("companion") && current(session) ? [{ instance: "companion", title: "/btw" }] : [],
+         render: (view, props) => {
+             // Shown on screen, the tab's answer is read (`renderer.tsx`: `btw.seen` while the panel
+             // is visible).
+-            const id = props.instance ?? "";
++            const id = current(props.sessionId);
++            if (!id) return null;
+             const key = `${props.sessionId}\n${id}`;
+             if (unread[key] && Layout.PanelState(id, props.sessionId) === "visible") {
+                 delete unread[key];
+                 task.defer(refresh);
+             }
+-            return getPanel().render(env, view, props);
++            return getPanel().render(env, view, { ...props, instance: id });
+         },
+         label: (view, props) => getPanel().label(env, view, props),
+-        onClose: (props) => {
+-            if (props.instance) {
+-                delete env.copied[props.instance];
+-                delete unread[`${props.sessionId}\n${props.instance}`];
+-                dispatch(props.sessionId, {
+-                    type: "removed",
+-                    session: props.sessionId,
+-                    id: props.instance,
+-                });
+-            }
+-        },
+     });
+ });
+diff --git a/packages/desktop/plugins/btw/machine.js b/packages/desktop/plugins/btw/machine.js
+index ce7950b..6265169 100644
+--- a/packages/desktop/plugins/btw/machine.js
++++ b/packages/desktop/plugins/btw/machine.js
+@@ -33,9 +33,10 @@ function running(state, session, id, attempt) {
+ }
+ 
+ machine.step = function (state, event) {
+-    if (event.type === "asked") {
++    if (event.type === "asked" || event.type === "followed") {
+         const question = trim(event.info.question);
+-        if (question === "" || live(state, event.session, event.id)) {
++        const previous = live(state, event.session, event.id);
++        if (question === "" || (event.type === "asked" ? previous : previous?.status.kind === "running")) {
+             return [];
+         }
+         state.issued += 1;
+@@ -47,8 +48,8 @@ machine.step = function (state, event) {
+         });
+         return [
+             { type: "persist-question", id: event.id, info },
+-            { type: "open-tab", id: event.id },
+-            { type: "generate", id: event.id, attempt, question },
++            ...(event.type === "asked" ? [{ type: "open-tab", id: event.id }] : []),
++            { type: "generate", id: event.id, attempt, info },
+         ];
+     } else if (event.type === "retried") {
+         // A stored chat this window never asked (one restored after a reload) is retryable too.
+@@ -61,21 +62,17 @@ machine.step = function (state, event) {
+             info = { ...c.info };
+         } else if (event.saved && trim(event.saved.answer || "") === "") {
+             const s = event.saved;
+-            info = { question: s.question, created: s.created, agent: s.agent, model: s.model };
++            info = { ...s };
+         } else {
+             return [];
+         }
+         state.issued += 1;
+         const attempt = state.issued;
+-        if (event.agent && event.agent !== "") {
+-            info.agent = event.agent;
+-        }
+-        info.model = event.model ?? info.model;
+         put(state, event.session, event.id, {
+             info,
+             status: { kind: "running", attempt, started: event.now },
+         });
+-        return [{ type: "generate", id: event.id, attempt, question: info.question }];
++        return [{ type: "generate", id: event.id, attempt, info }];
+     } else if (event.type === "succeeded") {
+         const [info, started] = running(state, event.session, event.id, event.attempt);
+         if (info == null) {
+@@ -141,10 +138,10 @@ machine.find = find;
+ machine.tab = function (state, saved, session, id) {
+     const c = live(state, session, id);
+     if (c) {
+-        return c.info.question;
++        return c.info.history?.[0]?.question ?? c.info.question;
+     }
+     const s = find(saved, id);
+-    return s ? s.question : null;
++    return s ? s.history?.[0]?.question ?? s.question : null;
+ };
+ 
+ // What `id`'s panel shows, with what the chat was asked with.
+@@ -163,7 +160,7 @@ machine.view = function (state, saved, session, id) {
+     if (s == null) {
+         return [{ kind: "missing" }, null];
+     }
+-    const info = { question: s.question, created: s.created, agent: s.agent, model: s.model };
++    const info = s;
+     if (s.answer == null) {
+         return [{ kind: "failed", failure: { reason: "interrupted" } }, info];
+     }
+diff --git a/packages/desktop/plugins/btw/panel.js b/packages/desktop/plugins/btw/panel.js
+index 6a7aec3..75f2552 100644
+--- a/packages/desktop/plugins/btw/panel.js
++++ b/packages/desktop/plugins/btw/panel.js
+@@ -44,9 +44,7 @@ const LABEL_TEXT = Object.freeze({
+ 
+ panel.label = function (env, view, props) {
+     const id = props.instance ?? "";
+-    const title =
+-        machine.tab(env.state, env.saved(props.sessionId), props.sessionId, id) ??
+-        env.I18n.T("tab.title");
++    const title = "/btw";
+     // A label of its own keeps the trigger's ink, selected or not (`flex items-center gap-1.5`).
+     const unread = env.unread(props.sessionId, id);
+     return view.Memo(`btw-label-${id}`, unread ? `${title}\n` : title, () => {
+@@ -196,6 +194,7 @@ const SCROLL = Object.freeze({
+     grow: 1,
+     minH: 0,
+     scrollY: true,
++    stickBottom: true,
+     align: "center",
+ });
+ const CONTENT = Object.freeze({ key: "btw-content", w: "full", maxW: SESSION_W, px: 24, pt: 24, pb: 32 });
+@@ -234,6 +233,7 @@ function prompt(env, view, id, info, agent, model, stamp) {
+     // Column container lets wrapped text constrain along the cross axis (matching
+     // `session-view`'s `user_bubble`), whereas a `row` keeps non-shrinking text on one line.
+     return ui.col(PROMPT, { key: `btw-prompt-${id}` }, [
++        ...(info.quote ? [ui.text(info.quote, { ...META_CUT, help: info.quote })] : []),
+         ui.row(PROMPT_ROW, [
+             ui.row(BUBBLE_SLOT, [
+                 ui.col(BUBBLE, [ui.text(question, QUESTION)]),
+@@ -294,7 +294,7 @@ function answered(env, view, id, answer, agent, model, duration) {
+     if (parts.length > 0) {
+         footer.push(meta(parts.join(" \u00b7 "), true));
+     }
+-    return ui.col(ANSWER, [
++    return ui.col(ANSWER, { key: `btw-answer-${id}` }, [
+         ui.markdown({ source: answer, lineHeight: 25.2, w: "full" }),
+         ui.row(ANSWER_FOOTER, footer),
+     ]);
+@@ -338,7 +338,15 @@ panel.render = function (env, view, props) {
+     const id = props.instance ?? "";
+     const [phase, info] = machine.view(env.state, env.saved(session), session, id);
+     const body = [];
+-    if (info && phase.kind !== "missing") {
++    if (info && phase.kind !== "missing" && info.question) {
++        for (const [index, turn] of (info.history ?? []).entries()) {
++            const key = `${id}-${index}`;
++            const agent = capitalize(turn.agent);
++            const model = modelLabel(env, turn.model);
++            const stamp = turn.created != null ? env.I18n.Date(turn.created, "time") : "";
++            body.push(prompt(env, view, key, turn, agent, model, stamp));
++            body.push(answered(env, view, key, turn.answer, agent, model, turn.duration));
++        }
+         const agent = capitalize(info.agent);
+         const model = modelLabel(env, info.model);
+         const stamp = info.created != null ? env.I18n.Date(info.created, "time") : "";
+@@ -367,10 +375,41 @@ panel.render = function (env, view, props) {
+             );
+         }
+     }
++    const editor = env.editor(id);
++    const selected = info && env.selectedModel(id, info);
++    const running = phase.kind === "running";
++    const tabs = env.saved(session).map(chat => {
++        const title = chat.history?.[0]?.question || chat.question || "新提问";
++        return ui.row({ key: `thread-${chat.id}`, radius: 6, align: "center", gap: 3,
++            fill: chat.id === id ? "surface-2" : "bg-base" }, [
++            ui.button({ text: title.length > 14 ? title.slice(0, 14) + "…" : title, variant: "ghost-muted", size: "small",
++                onPress: () => env.select(session, chat.id) }),
++            ui.button({ text: "×", variant: "ghost-muted", size: "small", onPress: () => env.remove(session, chat.id) }),
++        ]);
++    });
++    tabs.push(ui.button({ key: "btw-add", text: "+", variant: "ghost-muted", size: "small", onPress: () => env.add(session) }));
+     return ui.col(PANEL, [
+-        ui.col(SCROLL, [
++        ui.row({ key: "btw-tabs", scrollX: true, w: "full", h: 42, px: 10, align: "center", gap: 4 }, tabs),
++        ui.col(SCROLL, { key: `btw-scroll-${id}` }, [
+             ui.col(CONTENT, body),
+         ]),
++        ui.col({ key: "btw-compose-wrap", w: "full", px: 12, pb: 10 }, [
++        ui.col({ key: "btw-composer", w: "full", border: "border-weak", borderWidth: 1, radius: 12, px: 10, py: 8, gap: 6 }, [
++            ...(env.quotes[id] ? [ui.row({ key: "btw-quote", w: "full", fill: "surface-2", radius: 6, px: 8, align: "center" }, [
++                ui.text(env.quotes[id].replace(/\s+/g, " "), { ...META_CUT, grow: 1 }),
++                ui.button({ text: "×", size: "small", variant: "ghost-muted", onPress: () => { delete env.quotes[id]; env.refresh(); } }),
++            ])] : []),
++            ui.field({ editor, key: `btw-input-${id}`, label: "侧边提问", placeholder: "随便问点什么，选中左侧文字后按 Alt+Q 引用…", w: "full", multiline: true,
++                onSubmit: () => env.follow(session, id, editor.Text()) }),
++            ui.row({ gap: 8, w: "full", align: "center" }, [
++                ui.button({ key: "btw-model", text: (selected ? modelLabel(env, selected) : "跟随主会话") + " ⌄", variant: "ghost-muted", size: "small",
++                    onPress: () => env.pickModel(session, id) }),
++                ui.spacer(),
++                ui.button({ key: "btw-send", text: running ? "回答中…" : "↑", size: "small", disabled: running,
++                    onPress: () => env.follow(session, id, editor.Text()) }),
++            ]),
++        ]),
++        ]),
+     ]);
+ };
+ 
+diff --git a/packages/desktop/plugins/mod-voice/init.js b/packages/desktop/plugins/mod-voice/init.js
+new file mode 100644
+index 0000000..046b92f
+--- /dev/null
++++ b/packages/desktop/plugins/mod-voice/init.js
+@@ -0,0 +1,170 @@
++const plugin = require("@opencode/plugin");
++
++const presets = {
++    mimo: { endpoint: "https://api.xiaomimimo.com/v1/chat/completions", model: "mimo-v2.5-asr" },
++    openai: { endpoint: "https://api.openai.com/v1/audio/transcriptions", model: "whisper-1" },
++};
++
++function base64(bytes) {
++    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    const chunks = [];
++    let chunk = "";
++    for (let i = 0; i < bytes.length; i += 3) {
++        const a = bytes[i], b = bytes[i + 1] ?? 0, c = bytes[i + 2] ?? 0;
++        chunk += alphabet[a >> 2] + alphabet[((a & 3) << 4) | (b >> 4)]
++            + (i + 1 < bytes.length ? alphabet[((b & 15) << 2) | (c >> 6)] : "=")
++            + (i + 2 < bytes.length ? alphabet[c & 63] : "=");
++        if (chunk.length >= 4096) { chunks.push(chunk); chunk = ""; }
++    }
++    return chunks.join("") + chunk;
++}
++
++function request(config, key, wav, now) {
++    if (config.provider === "mimo") {
++        return { headers: key ? { "api-key": key } : {}, json: {
++            model: config.model,
++            messages: [{ role: "user", content: [{ type: "input_audio", input_audio: {
++                data: `data:audio/wav;base64,${base64(wav)}`, format: "wav",
++            } }] }],
++            asr_options: { language: config.language || "auto" }, stream: false,
++        } };
++    }
++    const boundary = `OpenCodeVoice${now}`;
++    const encoder = new TextEncoder();
++    const field = (name, value) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
++    const header = encoder.encode(field("model", config.model) + field("response_format", "json")
++        + (config.language ? field("language", config.language) : "")
++        + `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="recording.wav"\r\nContent-Type: audio/wav\r\n\r\n`);
++    const footer = encoder.encode(`\r\n--${boundary}--\r\n`);
++    const bytes = new Uint8Array(header.length + wav.length + footer.length);
++    bytes.set(header); bytes.set(wav, header.length); bytes.set(footer, header.length + wav.length);
++    const headers = { "Content-Type": `multipart/form-data; boundary=${boundary}` };
++    if (key) headers.Authorization = `Bearer ${key}`;
++    return { headers, bytes };
++}
++
++module.exports = plugin.defineWindow((ctx) => {
++    const GetService = (name) => ctx.GetService(name);
++    const Audio = GetService("Audio"), Http = GetService("Http"), Dialog = GetService("Dialog");
++    const Secrets = GetService("Secrets"), System = GetService("System"), Toast = GetService("Toast");
++    const Tabs = GetService("Tabs"), Composer = GetService("Composer");
++    const saved = GetService("Store").Value("settings", null);
++    let state = { kind: "idle" };
++
++    async function configure() {
++        if (state.kind !== "idle") { Toast.Info("请先结束录音或等待转写完成。"); return; }
++        state = { kind: "settings" };
++        try { await choose(); } finally { state = { kind: "idle" }; }
++    }
++
++    async function choose() {
++        const current = saved.Get();
++        const profiles = { ...(current?.profiles || {}) };
++        if (current && !current.profiles && (current.provider === "mimo" || current.provider === "openai")) {
++            profiles[current.provider] = current;
++        }
++        const provider = await Dialog.SelectAsync({ title: "语音输入 · 转写服务", value: current?.provider,
++            options: [{ value: "mimo", label: "小米 MiMo" }, { value: "openai", label: "OpenAI 兼容接口" },
++                { value: "hex", label: "Hex（本地离线）" }] });
++        if (!provider) return;
++        if (provider === "hex") {
++            saved.Set({ provider, profiles });
++            Toast.Info("已切换到 Hex 本地转写。首次使用请在 Hex 中下载语音模型。");
++            return;
++        }
++        const prior = profiles[provider];
++        if (prior && current.provider !== provider) {
++            const action = await Dialog.SelectAsync({ title: "切换转写服务", options: [
++                { value: "use", label: `使用已保存的配置 · ${prior.model}` }, { value: "edit", label: "修改配置" },
++            ] });
++            if (!action) return;
++            if (action === "use") { saved.Set({ provider, profiles }); Toast.Info("已切换转写服务。"); return; }
++        }
++        const defaults = prior?.provider === provider ? prior : presets[provider];
++        const address = await Dialog.PromptAsync({ title: "转写接口地址", initial: defaults.endpoint });
++        if (address == null) return;
++        const endpoint = address.trim();
++        if (!/^https:\/\//i.test(endpoint) && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(endpoint)) {
++            Toast.Error("请使用 HTTPS 地址，或本机 HTTP 接口。"); return;
++        }
++        const name = await Dialog.PromptAsync({ title: "转写模型", initial: defaults.model });
++        if (name == null || !name.trim()) return;
++        const input = await Dialog.PromptAsync({ title: "语言（留空自动识别）", initial: defaults.language ?? "",
++            placeholder: provider === "mimo" ? "auto, zh, or en" : "ISO language code" });
++        if (input == null) return;
++        const language = input.trim().toLowerCase();
++        if (language && !(provider === "mimo" ? ["auto", "zh", "en"].includes(language) : /^[a-z]{2}$/.test(language))) {
++            Toast.Error("不支持该语言代码。"); return;
++        }
++        const same = prior?.provider === provider && prior.endpoint === endpoint;
++        const existing = same && !prior.anonymous ? await Secrets.GetAsync(prior.credential || "api-key") : null;
++        const key = await Dialog.PromptAsync({ title: provider === "mimo" ? "小米 MiMo API Key" : "转写 API Key", secret: true,
++            body: existing ? "已保存密钥，留空保留。输入新密钥可替换。" : "请输入此接口的 API Key，无需填写 Bearer 前缀。" });
++        if (key == null) return;
++        const secret = key.trim().replace(/^Bearer\s+/i, "").trim() || existing;
++        if (!secret && (provider === "mimo" || endpoint === presets.openai.endpoint)) {
++            Toast.Error("未保存：该服务需要 API Key，请右键麦克风重新设置。"); return;
++        }
++        if (secret && /\s/.test(secret)) { Toast.Error("密钥中含空白，请检查复制的内容。"); return; }
++        const credential = secret && secret !== existing ? `voice-${provider}-${System.Now()}` : prior?.credential || "api-key";
++        if (secret && secret !== existing && (!await Secrets.SetAsync(credential, secret) || await Secrets.GetAsync(credential) !== secret)) {
++            Toast.Error("无法保存或读回系统凭据，请检查 Windows 凭据管理器。"); return;
++        }
++        profiles[provider] = { provider, endpoint, model: name.trim(), language, credential, anonymous: !secret };
++        saved.Set({ provider, profiles });
++        if (prior && !prior.anonymous && (!secret || credential !== (prior.credential || "api-key"))) await Secrets.DeleteAsync(prior.credential || "api-key");
++        Toast.Info("语音输入已配置。");
++    }
++
++    function target() {
++        const tab = Tabs.List().find((tab) => tab.active);
++        return tab && Composer.Active() ? `${tab.server}\n${tab.id}` : null;
++    }
++
++    async function toggle() {
++        if (state.kind !== "idle" && state.kind !== "recording") return;
++        if (state.kind === "idle") {
++            const current = saved.Get();
++            if (current?.provider === "hex") { Toast.Info("请点击输入框的麦克风启动 Hex。"); return; }
++            const config = current?.profiles ? current.profiles[current.provider] : current;
++            if (!config || !["mimo", "openai"].includes(config.provider) || current.provider !== config.provider) { await configure(); return; }
++            const origin = target();
++            if (!origin) return;
++            state = { kind: "opening" };
++            try {
++                const key = config.anonymous ? null : await Secrets.GetAsync(config.credential || "api-key");
++                if (!key && (!config.anonymous || config.provider === "mimo")) {
++                    state = { kind: "idle" };
++                    Toast.Error("未读到转写密钥，请右键麦克风设置 API Key。未开始录音。"); return;
++                }
++                const capture = await Audio.StartCaptureAsync({ format: "wav", maxSeconds: 120 });
++                if (!capture) { state = { kind: "idle" }; Toast.Error("麦克风不可用。"); return; }
++                state = { kind: "recording", capture, config, origin, key };
++                Toast.Info("正在录音，再次点击麦克风结束并转写。");
++            } catch (_) { state = { kind: "idle" }; Toast.Error("无法启动录音，请检查系统权限。"); }
++            return;
++        }
++        const { capture, config, origin, key } = state;
++        state = { kind: "transcribing" };
++        try {
++            const wav = await capture.StopAsync();
++            if (!wav || wav.length <= 44) { Toast.Error("未录到声音。"); return; }
++            const res = await Http.FetchAsync({ url: config.endpoint, method: "POST", timeout: 90, ...request(config, key, wav, System.Now()) });
++            if (res.status === 401) {
++                Toast.Error(`${config.provider === "mimo" ? "小米 MiMo" : "转写接口"} 鉴权失败（401）。请右键麦克风，核对接口地址和该平台的 API Key。`); return;
++            }
++            const choice = res.json?.choices?.[0];
++            const words = config.provider === "mimo" ? choice?.message?.content : res.json?.text;
++            if (!res.ok || choice?.finish_reason === "length" || choice?.finish_reason === "content_filter"
++                || typeof words !== "string" || !words.trim()) {
++                Toast.Error(`转写失败${res.status ? ` (HTTP ${res.status})` : ""}。`); return;
++            }
++            if (target() === origin) Composer.InsertText(words.trim());
++            else { System.CopyText(words.trim()); Toast.Info("已切换输入框，转写内容已复制到剪贴板。"); }
++        } catch (_) { Toast.Error("转写失败，请检查网络和转写接口。"); }
++        finally { state = { kind: "idle" }; }
++    }
++
++    ctx.AddCommand({ id: "toggle", title: "Start or stop voice transcription", hidden: true, run: () => task.spawn(toggle) });
++    ctx.AddCommand({ id: "settings", title: "语音输入设置", run: () => task.spawn(configure) });
++});
+diff --git a/packages/desktop/plugins/mod-voice/plugin.toml b/packages/desktop/plugins/mod-voice/plugin.toml
+new file mode 100644
+index 0000000..51ebbda
+--- /dev/null
++++ b/packages/desktop/plugins/mod-voice/plugin.toml
+@@ -0,0 +1,11 @@
++#:schema ../plugin.schema.json
++id = "mod-voice"
++name = "Voice transcription"
++version = "1.0.0"
++contract = "1.21"
++description = "语音输入：Hex 本地转写、小米 MiMo 或 OpenAI 兼容接口"
++entry = "init.js"
++
++[[stores]]
++name = "settings"
++scope = "global"

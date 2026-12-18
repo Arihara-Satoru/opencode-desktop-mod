@@ -516,6 +516,19 @@ function main() {
   const asarPath = resolveAsarPath();
   const bakPath = `${asarPath}.bak`;
 
+  if (process.platform === "win32" && !process.env.OPENCODE_ASAR_PATH && !fs.existsSync(asarPath)) {
+    const runeInstall = getCandidateAsarPaths()
+      .map((candidate) => path.dirname(path.dirname(candidate)))
+      .find((dir) => fs.existsSync(path.join(dir, "opencode-desktop.exe"))
+        && fs.existsSync(path.join(dir, "opencode-desktop.dll")));
+    if (runeInstall) {
+      console.error(`[错误] 检测到 OpenCode Desktop（Rune）：${runeInstall}`);
+      console.error("Rune 不使用 app.asar，旧版补丁和还原脚本仅适用于 Electron。");
+      console.error("OpenCode Desktop 2.6.3 请使用 build-rune.ps1 构建独立 Mod，参见 rune/README.md。");
+      process.exit(1);
+    }
+  }
+
   if (!asarPath || (!fs.existsSync(asarPath) && !fs.existsSync(bakPath))) {
     console.error(`[错误] 未找到 OpenCode 的 app.asar 文件！`);
     console.error(`尝试检索的路径列表：`);
